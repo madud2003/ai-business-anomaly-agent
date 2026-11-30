@@ -1,0 +1,66 @@
+====================================
+Pipeline started: Mon Nov 30 22:59:01 IST 2026
+Data loaded successfully
+
+DATA QUALITY REPORT
+No data quality issues detected.
+
+EMAIL NOTIFICATION SYSTEM
+
+============================================================
+ACTIVE ALERTS
+============================================================
+
+Alert ID: 1
+Metric: marketing_spend
+First detected: 2026-11-30T22:57:32
+Last detected: 2026-11-30T22:59:01
+Severity: Anomaly
+Status: Open
+
+Alert ID: 2
+Metric: refunds
+First detected: 2026-11-30T22:37:35
+Last detected: 2026-11-30T22:59:01
+Severity: Moderate
+Status: Open
+
+============================================================
+ALERT MANAGEMENT
+============================================================
+No new alerts created.
+
+Anomaly records saved to SQLite.
+
+============================================================
+STORED ANOMALY HISTORY
+============================================================
+(2, '2026-11-29', 'refunds', 659.0, 1356.857142857143, -51.43188039587282, -1.219716598514902, -1.5445072463768115, 1, 'Moderate', '2026-11-30 16:59:33')
+(1, '2026-11-29', 'marketing_spend', 5004.0, 8555.714285714286, -41.51277341793288, -3.5955894592555424, -3.3245497630331755, 2, 'Anomaly', '2026-11-30 16:59:33')
+
+============================================================
+HYBRID ANOMALY DETECTION REPORT
+============================================================
+
+Metric: marketing_spend
+Severity: Anomaly
+Current Value: 5004.0
+Baseline: 8555.714285714286
+Percentage Deviation: -41.51 %
+Z-score: -3.6
+Modified Z-score: -3.32
+Votes: 2 / 3
+------------------------------------------------------------
+
+Metric: refunds
+Severity: Moderate
+Current Value: 659.0
+Baseline: 1356.857142857143
+Percentage Deviation: -51.43 %
+Z-score: -1.22
+Modified Z-score: -1.54
+Votes: 1 / 3
+------------------------------------------------------------
+Pipeline finished: Mon Nov 30 22:59:01 IST 2026
+Exit code: 0
+====================================
