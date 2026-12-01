@@ -4,7 +4,7 @@
 
 An offline-capable business monitoring application that loads daily business
 metrics, detects unusual behavior, explains cross-metric patterns, and
-optionally uses configured language-model providers to answer investigations.
+optionally uses NVIDIA AI to investigate findings.
 
 ## Problem statement
 
@@ -12,51 +12,66 @@ Business teams need to spot unusual changes in revenue, orders, traffic,
 conversion, marketing spend, and refunds without relying on a single anomaly
 algorithm or manually inspecting every data point. This project combines
 statistical detectors, deterministic business rules, alerts, and an optional
-multi-provider AI agent to support that workflow.
+AI agent to support that workflow. It runs without provider credentials using
+local analysis and deterministic fallback.
 
-## Architecture overview
+## Architecture
 
-```text
-Excel metrics
-  -> loading and validation
-  -> rolling statistics, Z-score, MAD, hybrid and cross-metric analysis
-  -> deterministic insights and business reasoning
-  -> SQLite anomaly history and alert management
-  -> Streamlit dashboard
-
-AI investigation requests
-  -> MultiProviderAgent and allowlisted tool dispatcher
-  -> ProviderRouter (NVIDIA), retry policy and ProviderMonitor
-  -> deterministic local fallback when providers are unavailable
+```mermaid
+flowchart TD
+    Workbook["Sample Excel workbook"] --> Loader["Load and validate data"]
+    Loader --> Analysis["Rolling baseline, Z-score, MAD and hybrid detection"]
+    Analysis --> Reasoning["Rule-based business reasoning"]
+    Analysis --> Storage["SQLite anomaly history and alerts"]
+    Reasoning --> Dashboard["Streamlit dashboard"]
+    Storage --> Dashboard
+    Dashboard --> Agent["MultiProviderAgent"]
+    Agent --> Tools["Allowlisted tools with schema validation"]
+    Agent --> Router["ProviderRouter, retries and monitoring"]
+    Router --> NVIDIA["NVIDIA API adapter"]
+    Agent -->|"Provider unavailable or request fails"| Fallback["Deterministic local fallback"]
+    Fallback --> Tools
+    Dashboard -->|"One-off AI investigation"| Router
+    Dashboard -->|"Provider unavailable"| LocalInsight["Deterministic evidence summary"]
 ```
+
+The provider interfaces remain reusable, but NVIDIA is currently the only
+configured external provider; there is no secondary provider to fail over to.
+Providerless operation uses local analysis and deterministic responses.
 
 ## Core features
 
 - Streamlit monitoring dashboard and batch pipeline entry points.
 - Excel data loading, input validation, metric analysis, rolling statistical
   detection, MAD detection, hybrid detection, and cross-metric analysis.
-- Deterministic business explanations and insight generation.
+- Deterministic cross-metric explanations and recommended actions.
 - SQLite persistence for anomaly history and alerts.
 - Alert acknowledgement/resolution and optional SMTP email notifications.
-- NVIDIA provider adapter with unified tool schemas, centralized
-  validation/allowlisting, provider routing, monitoring, retry and
-  deterministic fallback.
+- NVIDIA provider adapter with shared routing and monitoring abstractions,
+  bounded retries, allowlisted tool calls, and deterministic local fallback.
 
-## Production-readiness status
+## Screenshots
 
-The project has local reliability safeguards for a portfolio application:
-validated input data, bounded agent and provider operations, parameterized
-SQLite access, controlled tool errors, provider failover, and offline tests.
-It is not a production deployment template: it has no multi-user
-authentication, centralized secrets manager, high-availability database,
-automated backup service, or external monitoring.
+No screenshots are included yet. Follow the [demo guide](docs/demo_guide.md)
+to capture genuine screens from a local run. Add images under
+`docs/screenshots/` and link only the captures you actually create.
+
+## Project scope
+
+The project has local reliability safeguards suitable for demonstrating a
+portfolio application: validated input data, bounded agent and provider
+operations, parameterized SQLite access, controlled tool errors, provider
+retry/cooldown behavior, deterministic fallback, and offline tests. Only the
+NVIDIA adapter is currently configured, so cross-provider failover is not
+exercised. This is a local project, not a cloud deployment template.
 
 ## Technology stack
 
 - Python (validated with Python 3.12)
 - Streamlit, pandas, NumPy, Plotly, and openpyxl
 - SQLite for local anomaly and alert storage
-- Google Gen AI SDK and the OpenAI-compatible NVIDIA API client
+- OpenAI Python SDK configured for NVIDIA's compatible API
+- JSON Schema validation for agent tools
 - python-dotenv for local configuration
 
 ## Project structure
@@ -151,6 +166,9 @@ workbook rather than accepting custom uploads. Anomaly explanations distinguish
 measured evidence from unverified hypotheses; AI requests use configured
 providers when available and deterministic local fallback otherwise.
 
+For a reproducible 5–10 minute walkthrough, see the
+[local demo guide](docs/demo_guide.md).
+
 Run the batch analysis and alert pipeline:
 
 ```bash
@@ -161,6 +179,30 @@ The batch pipeline may send email when new alerts are created and SMTP is
 configured. `run_pipeline.sh` wraps this command and writes local logs. There
 is no built-in scheduler; use an operating-system scheduler to invoke the
 wrapper if recurring runs are needed.
+
+## Agent workflow
+
+The agent receives the user's question and, in the dashboard, a short
+statistical summary for the selected date range. The NVIDIA adapter may
+request one of the allowlisted metric-summary, anomaly-history, or active-alert
+tools. Tool names and arguments are validated before dispatch, and the agent
+loop and tool-call count are bounded.
+
+If NVIDIA is not configured or a provider request fails, the agent uses a
+deterministic local fallback. It can answer supported summary, history, alert,
+and rule-based pattern queries using local data; this fallback is not another
+language model and does not provide free-form LLM reasoning. The one-off AI
+investigation in Business Insights also displays a deterministic evidence
+summary when NVIDIA is unavailable.
+
+## Anomaly detection
+
+Metric analysis compares each value with a rolling baseline built from prior
+observations and calculates rolling Z-scores and modified Z-scores based on
+the median absolute deviation (MAD). The hybrid detector combines percentage
+deviation, Z-score, and MAD votes into severity levels. Rule-based business
+reasoning highlights selected cross-metric patterns and labels potential
+causes as hypotheses rather than established facts.
 
 ## Continuous integration
 
@@ -194,6 +236,31 @@ docker build --tag ai-business-anomaly-agent:ci .
 The evaluation uses synthetic fixtures and writes reports under `reports/`,
 which is ignored by Git. Docker validation only builds a local image; it does
 not publish or deploy it.
+
+## Offline evaluation
+
+The checked-in golden dataset contains 50 synthetic cases across detection
+(14), reasoning (11), tool behavior (10), reliability (13), and data
+validation (2). The benchmark runs the existing detectors against labeled
+series and reports precision, recall, F1, accuracy, specificity, and false
+positive rate where labels permit. It also scores rule-based reasoning with a
+deterministic rubric, exercises tools with scripted providers, and checks
+simulated provider failure/recovery behavior.
+
+The aggregate scorecard weights detection, reasoning, tool use, and
+reliability. It is an internal synthetic benchmark only: it is not an
+industry-standard rating, a measure of live NVIDIA model quality, or evidence
+of real-world detection performance. The tool benchmark does not assess live
+model tool-selection quality, and no latency claim is made.
+
+Run it offline with blank provider credentials:
+
+```bash
+NVIDIA_API_KEY= python -m src.evaluation.evaluator
+```
+
+Reports are generated locally under `reports/`; the benchmark makes no
+external provider calls.
 
 ## Docker
 
@@ -244,6 +311,33 @@ and the initialized SQLite schema. It does not contact NVIDIA.
 SQLite uses a bounded busy timeout and serializes alert lifecycle writes; a
 database failure is reported in the dashboard or batch output without
 returning raw database errors to the agent.
+
+To check the container and persisted database on macOS:
+
+```bash
+docker compose up --build -d
+curl -fsS http://localhost:8501/_stcore/health
+
+docker compose exec \
+  -e NVIDIA_API_KEY= \
+  -e SMTP_EMAIL= \
+  -e SMTP_PASSWORD= \
+  -e ALERT_RECEIVER= \
+  app python main.py
+
+docker compose exec app python -c \
+  "import sqlite3; c=sqlite3.connect('/var/lib/ai-business-anomaly-agent/anomaly_history.db'); print(c.execute('SELECT COUNT(*) FROM anomalies').fetchone()[0]); c.close()"
+docker compose restart app
+curl -fsS http://localhost:8501/_stcore/health
+docker compose exec app python -c \
+  "import sqlite3; c=sqlite3.connect('/var/lib/ai-business-anomaly-agent/anomaly_history.db'); print(c.execute('SELECT COUNT(*) FROM anomalies').fetchone()[0]); c.close()"
+
+docker compose down
+```
+
+Compare the two anomaly counts to verify persistence across a restart. `docker
+compose down` preserves the named volume; do not add `-v` unless you intend to
+delete its data.
 
 Back up SQLite using its online backup command, substituting the configured
 database path as needed:
@@ -311,13 +405,15 @@ same offline checks can run locally, in Docker, and on GitHub Actions.
 
 - The bundled workbook is a small synthetic dataset; production data sources
   and real-world detector thresholds require project-specific validation.
-- Provider availability depends on credentials, network access, and quota.
+- NVIDIA investigations require an NVIDIA API key, network access, and
+  available provider quota. The only configured external adapter is NVIDIA.
 - The application uses local SQLite storage and has no built-in scheduler.
+- The evaluation data is synthetic and cannot establish real-world model or
+  detector performance.
 - There is no automated backup, multi-user authorization, or centralized
-  operational monitoring; deploy only after adding controls appropriate to
-  the data and environment.
+  operational monitoring.
 
-## Roadmap
+## Future improvements
 
-- Add deployment-specific data connectors and operational monitoring.
-- Improve detector calibration with domain-specific production data.
+- Validate detector thresholds against representative, labeled business data.
+- Add genuine dashboard screenshots after completing the local demo.
