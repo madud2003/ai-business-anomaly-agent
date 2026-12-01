@@ -1,5 +1,4 @@
 import copy
-import json
 import unittest
 from unittest.mock import Mock
 
@@ -7,8 +6,6 @@ from src.multi_provider_agent import (
     FALLBACK_RESPONSE,
     MultiProviderAgent,
 )
-from src.providers.gemini_provider import _convert_messages as convert_gemini_messages
-from src.providers.nvidia_provider import _convert_messages as convert_nvidia_messages
 from src.providers.provider_monitor import ProviderMonitor
 from src.providers.provider_router import ProviderRouter
 from src.providers.response import LLMResponse, ToolCall
@@ -46,6 +43,9 @@ class MultiProviderAgentTests(unittest.TestCase):
         dispatcher=None,
         max_iterations=5,
         max_history_messages=20,
+        max_query_chars=None,
+        max_context_chars=None,
+        max_tool_calls_per_iteration=None,
     ):
         monitor = ProviderMonitor()
         for name in providers:
@@ -58,6 +58,9 @@ class MultiProviderAgentTests(unittest.TestCase):
             tool_dispatcher=dispatcher,
             max_iterations=max_iterations,
             max_history_messages=max_history_messages,
+            max_query_chars=max_query_chars,
+            max_context_chars=max_context_chars,
+            max_tool_calls_per_iteration=max_tool_calls_per_iteration,
         )
         return agent, monitor, dispatcher
 
@@ -73,11 +76,11 @@ class MultiProviderAgentTests(unittest.TestCase):
 
     def test_normal_response_and_conversation_history(self):
         provider = DummyProvider(
-            "gemini",
-            [self.response("gemini", content="Revenue averaged 42.")],
+            "primary",
+            [self.response("primary", content="Revenue averaged 42.")],
         )
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             max_history_messages=1,
         )
 
@@ -99,12 +102,146 @@ class MultiProviderAgentTests(unittest.TestCase):
         )
         self.assertEqual(provider.tools[0][0]["name"], "get_anomaly_history")
 
+    def test_system_context_precedes_conversation_messages(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="The evidence is clear.")],
+        )
+        agent, _, _ = self.make_agent({"primary": provider})
+
+        agent.run_result(
+            "What changed?",
+            conversation=[
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer"},
+            ],
+            system_context="Selected date range contains anomaly evidence.",
+        )
+
+        messages = provider.messages[0]
+        self.assertEqual(
+            messages,
+            [
+                {
+                    "role": "system",
+                    "content": "Selected date range contains anomaly evidence.",
+                },
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer"},
+                {"role": "user", "content": "What changed?"},
+            ],
+        )
+
+    def test_system_context_and_user_query_share_the_context_limit(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="unused")],
+        )
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            max_query_chars=10,
+            max_context_chars=10,
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceed max_context_chars"):
+            agent.run_result("query", system_context="123456")
+
+        self.assertEqual(provider.messages, [])
+
+    def test_query_length_is_bounded_before_provider_request(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="unused")],
+        )
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            max_query_chars=5,
+            max_context_chars=10,
+        )
+
+        with self.assertRaisesRegex(ValueError, "must not exceed 5"):
+            agent.run("query too long")
+
+        self.assertEqual(provider.messages, [])
+
+    def test_context_limit_keeps_recent_history(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="done")],
+        )
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            max_query_chars=10,
+            max_context_chars=10,
+        )
+
+        agent.run(
+            "query",
+            conversation=[
+                {"role": "user", "content": "older"},
+                {"role": "assistant", "content": "new"},
+            ],
+        )
+
+        self.assertEqual(
+            provider.messages[0],
+            [
+                {"role": "assistant", "content": "new"},
+                {"role": "user", "content": "query"},
+            ],
+        )
+
+    def test_discards_old_conversation_messages_before_validating_them(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="done")],
+        )
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            max_history_messages=1,
+        )
+
+        agent.run(
+            "query",
+            conversation=[
+                {"role": "system", "content": "discard this message"},
+                {"role": "assistant", "content": "recent"},
+            ],
+        )
+
+        self.assertEqual(
+            provider.messages[0],
+            [
+                {"role": "assistant", "content": "recent"},
+                {"role": "user", "content": "query"},
+            ],
+        )
+
+    def test_oversized_provider_response_is_rejected(self):
+        provider = DummyProvider(
+            "primary",
+            [self.response("primary", content="x" * 11)],
+        )
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            max_query_chars=10,
+            max_context_chars=10,
+        )
+
+        result = agent.run_result("query")
+
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.content,
+            "The provider response exceeded the size limit.",
+        )
+
     def test_one_tool_call_and_final_response(self):
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
                 self.response(
-                    "gemini",
+                    "primary",
                     tool_calls=[
                         ToolCall(
                             id="summary-1",
@@ -113,12 +250,12 @@ class MultiProviderAgentTests(unittest.TestCase):
                         )
                     ],
                 ),
-                self.response("gemini", content="Revenue mean is 42."),
+                self.response("primary", content="Revenue mean is 42."),
             ],
         )
         dispatcher = Mock(return_value={"mean": 42})
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
         )
 
@@ -176,12 +313,54 @@ class MultiProviderAgentTests(unittest.TestCase):
             ["tool", "tool"],
         )
 
-    def test_unknown_tool_is_rejected(self):
+    def test_tool_call_count_is_bounded_before_dispatch(self):
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
                 self.response(
-                    "gemini",
+                    "primary",
+                    tool_calls=[
+                        ToolCall(
+                            id="summary-1",
+                            name="get_metric_summary",
+                            arguments={"metric": "traffic"},
+                        ),
+                        ToolCall(
+                            id="alerts-1",
+                            name="get_active_alerts",
+                            arguments={"limit": 2},
+                        ),
+                    ],
+                )
+            ],
+        )
+        dispatcher = Mock()
+        agent, _, _ = self.make_agent(
+            {"primary": provider},
+            dispatcher=dispatcher,
+            max_tool_calls_per_iteration=1,
+        )
+
+        result = agent.run_result("Summarize traffic and alerts.")
+
+        self.assertEqual(result.status, "partial")
+        dispatcher.assert_not_called()
+
+    def test_empty_provider_response_stops_without_repeating(self):
+        provider = DummyProvider("primary", [self.response("primary")])
+        agent, _, _ = self.make_agent({"primary": provider})
+
+        result = agent.run_result("Summarize revenue.")
+
+        self.assertEqual(result.content, "The agent did not return a response.")
+        self.assertEqual(len(provider.messages), 1)
+
+    def test_unknown_tool_is_rejected(self):
+        provider = DummyProvider(
+            "primary",
+            [
+                self.response(
+                    "primary",
                     tool_calls=[
                         ToolCall(
                             id="unknown-1",
@@ -190,12 +369,12 @@ class MultiProviderAgentTests(unittest.TestCase):
                         )
                     ],
                 ),
-                self.response("gemini", content="That request is unsupported."),
+                self.response("primary", content="That request is unsupported."),
             ],
         )
         dispatcher = Mock()
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
         )
 
@@ -210,10 +389,10 @@ class MultiProviderAgentTests(unittest.TestCase):
 
     def test_invalid_tool_arguments_are_rejected(self):
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
                 self.response(
-                    "gemini",
+                    "primary",
                     tool_calls=[
                         ToolCall(
                             id="invalid-1",
@@ -222,12 +401,12 @@ class MultiProviderAgentTests(unittest.TestCase):
                         )
                     ],
                 ),
-                self.response("gemini", content="The arguments are invalid."),
+                self.response("primary", content="The arguments are invalid."),
             ],
         )
         dispatcher = Mock()
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
         )
 
@@ -242,10 +421,10 @@ class MultiProviderAgentTests(unittest.TestCase):
 
     def test_unsupported_metric_is_rejected(self):
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
                 self.response(
-                    "gemini",
+                    "primary",
                     tool_calls=[
                         ToolCall(
                             id="invalid-metric-1",
@@ -254,12 +433,12 @@ class MultiProviderAgentTests(unittest.TestCase):
                         )
                     ],
                 ),
-                self.response("gemini", content="The metric is unsupported."),
+                self.response("primary", content="The metric is unsupported."),
             ],
         )
         dispatcher = Mock()
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
         )
 
@@ -274,10 +453,10 @@ class MultiProviderAgentTests(unittest.TestCase):
 
     def test_tool_execution_failure_returns_controlled_result(self):
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
                 self.response(
-                    "gemini",
+                    "primary",
                     tool_calls=[
                         ToolCall(
                             id="failure-1",
@@ -286,12 +465,12 @@ class MultiProviderAgentTests(unittest.TestCase):
                         )
                     ],
                 ),
-                self.response("gemini", content="The lookup failed."),
+                self.response("primary", content="The lookup failed."),
             ],
         )
         dispatcher = Mock(side_effect=RuntimeError("database unavailable"))
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
         )
 
@@ -311,20 +490,20 @@ class MultiProviderAgentTests(unittest.TestCase):
             "nvidia",
             [RuntimeError("NVIDIA unavailable")],
         )
-        gemini = DummyProvider(
-            "gemini",
-            [self.response("gemini", content="Failover response.")],
+        primary = DummyProvider(
+            "primary",
+            [self.response("primary", content="Failover response.")],
         )
         agent, monitor, _ = self.make_agent({
             "nvidia": nvidia,
-            "gemini": gemini,
+            "primary": primary,
         })
 
         answer = agent.run("Try either provider.")
 
         self.assertEqual(answer, "Failover response.")
         self.assertEqual(monitor.providers["nvidia"]["failure_count"], 1)
-        self.assertEqual(monitor.providers["gemini"]["failure_count"], 0)
+        self.assertEqual(monitor.providers["primary"]["failure_count"], 0)
 
     def test_all_providers_unavailable(self):
         providers = {
@@ -332,9 +511,9 @@ class MultiProviderAgentTests(unittest.TestCase):
                 "nvidia",
                 [RuntimeError("NVIDIA unavailable")],
             ),
-            "gemini": DummyProvider(
-                "gemini",
-                [RuntimeError("Gemini unavailable")],
+            "primary": DummyProvider(
+                "primary",
+                [RuntimeError("Primary unavailable")],
             ),
         }
         agent, _, _ = self.make_agent(providers)
@@ -348,15 +527,15 @@ class MultiProviderAgentTests(unittest.TestCase):
             arguments={},
         )
         provider = DummyProvider(
-            "gemini",
+            "primary",
             [
-                self.response("gemini", tool_calls=[call]),
-                self.response("gemini", tool_calls=[call]),
+                self.response("primary", tool_calls=[call]),
+                self.response("primary", tool_calls=[call]),
             ],
         )
         dispatcher = Mock(return_value=[])
         agent, _, _ = self.make_agent(
-            {"gemini": provider},
+            {"primary": provider},
             dispatcher=dispatcher,
             max_iterations=2,
         )
@@ -366,49 +545,6 @@ class MultiProviderAgentTests(unittest.TestCase):
         self.assertIn("maximum processing limit", answer)
         self.assertEqual(dispatcher.call_count, 1)
         self.assertEqual(len(provider.messages), 2)
-
-    def test_provider_message_conversions(self):
-        messages = [
-            {"role": "user", "content": "Summarize revenue."},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": "tool-1",
-                        "name": "get_metric_summary",
-                        "arguments": {"metric": "revenue"},
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "tool-1",
-                "name": "get_metric_summary",
-                "content": {"mean": 42},
-            },
-        ]
-
-        nvidia_messages = convert_nvidia_messages(messages)
-        self.assertEqual(
-            nvidia_messages[1]["tool_calls"][0]["function"]["arguments"],
-            json.dumps({"metric": "revenue"}, separators=(",", ":")),
-        )
-        self.assertEqual(nvidia_messages[2]["content"], '{"mean":42}')
-
-        gemini_messages, system_instruction = convert_gemini_messages(messages)
-        self.assertIsNone(system_instruction)
-        self.assertEqual(gemini_messages[1].role, "model")
-        self.assertEqual(
-            gemini_messages[1].parts[0].function_call.name,
-            "get_metric_summary",
-        )
-        self.assertEqual(gemini_messages[2].role, "user")
-        self.assertEqual(
-            gemini_messages[2].parts[0].function_response.name,
-            "get_metric_summary",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

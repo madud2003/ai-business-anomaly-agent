@@ -13,14 +13,17 @@ def convert_to_nvidia_tools(
 ) -> list[dict[str, Any]]:
     validate_tool_definitions(tool_definitions)
 
-    return [
-        {
+    converted_tools = []
+    for tool in tool_definitions:
+        parameters = deepcopy(tool["parameters"])
+        parameters.pop("additionalProperties", None)
+        converted_tools.append({
             "type": "function",
             "function": {
                 "name": tool["name"],
                 "description": tool["description"],
-                "parameters": deepcopy(tool["parameters"]),
+                "parameters": parameters,
             },
-        }
-        for tool in tool_definitions
-    ]
+        })
+
+    return converted_tools

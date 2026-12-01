@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
+import math
 from typing import Any
 
 
@@ -42,6 +43,15 @@ DEFAULT_RETRYABLE_CATEGORIES = frozenset({
 })
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 class ProviderError(Exception):
     def __init__(
         self,
@@ -61,10 +71,11 @@ class ProviderError(Exception):
             if retryable is None
             else retryable
         )
+        if type(self.retryable) is not bool:
+            raise TypeError("retryable must be a boolean.")
         self.retry_after = (
             retry_after
-            if isinstance(retry_after, (int, float))
-            and not isinstance(retry_after, bool)
+            if _is_finite_number(retry_after)
             and retry_after >= 0
             else None
         )
@@ -280,8 +291,11 @@ def _retry_after(error: BaseException) -> float | None:
 
 def _parse_retry_after(value: Any, milliseconds: bool = False) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        seconds = float(value) / (1000 if milliseconds else 1)
-        return seconds if seconds >= 0 else None
+        try:
+            seconds = float(value) / (1000 if milliseconds else 1)
+        except OverflowError:
+            return None
+        return seconds if _is_finite_number(seconds) and seconds >= 0 else None
 
     if not isinstance(value, str):
         return None
@@ -294,14 +308,15 @@ def _parse_retry_after(value: Any, milliseconds: bool = False) -> float | None:
         seconds = float(cleaned)
         if milliseconds:
             seconds /= 1000
-        return seconds if seconds >= 0 else None
+        return seconds if _is_finite_number(seconds) and seconds >= 0 else None
     except ValueError:
         pass
 
     if cleaned.endswith("s"):
         try:
-            return max(0.0, float(cleaned[:-1]))
-        except ValueError:
+            seconds = float(cleaned[:-1])
+            return max(0.0, seconds) if _is_finite_number(seconds) else None
+        except (ValueError, OverflowError):
             return None
 
     try:

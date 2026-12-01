@@ -9,14 +9,14 @@ def test_provider_monitor():
     )
 
     monitor.register("nvidia")
-    monitor.register("gemini")
+    monitor.register("backup")
 
     # Record successful requests
     monitor.record_success("nvidia", 0.8)
     monitor.record_success("nvidia", 1.2)
     monitor.record_success("nvidia", 1.0)
 
-    monitor.record_success("gemini", 2.5)
+    monitor.record_success("backup", 2.5)
 
     # Check latency
     nvidia_latency = monitor.get_average_latency("nvidia")
@@ -27,7 +27,7 @@ def test_provider_monitor():
 
     # Check eligibility
     assert monitor.is_eligible("nvidia")
-    assert monitor.is_eligible("gemini")
+    assert monitor.is_eligible("backup")
 
     # Record three failures
     monitor.record_failure("nvidia")
@@ -38,7 +38,7 @@ def test_provider_monitor():
     assert not monitor.is_eligible("nvidia")
 
     print("NVIDIA:", monitor.get_status("nvidia"))
-    print("Gemini:", monitor.get_status("gemini"))
+    print("Backup:", monitor.get_status("backup"))
 
     print("\nAll tests passed!")
 

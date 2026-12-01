@@ -1,6 +1,12 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
+
+MAX_ANOMALY_HISTORY_LIMIT = 20
+MAX_ACTIVE_ALERT_LIMIT = 100
+
 
 JSON_SCHEMA_TYPES = {
     "array",
@@ -28,6 +34,8 @@ UNIFIED_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "limit": {
                     "type": "integer",
                     "description": "Maximum number of anomaly records.",
+                    "minimum": 1,
+                    "maximum": MAX_ANOMALY_HISTORY_LIMIT,
                 },
             },
             "required": ["metric"],
@@ -60,6 +68,8 @@ UNIFIED_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "limit": {
                     "type": "integer",
                     "description": "Optional maximum number of alerts.",
+                    "minimum": 1,
+                    "maximum": MAX_ACTIVE_ALERT_LIMIT,
                 },
             },
             "required": [],
@@ -71,6 +81,17 @@ UNIFIED_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 ALLOWED_TOOL_NAMES = frozenset(
     tool["name"] for tool in UNIFIED_TOOL_DEFINITIONS
 )
+_TOOL_VALIDATORS = {
+    tool["name"]: Draft202012Validator(tool["parameters"])
+    for tool in UNIFIED_TOOL_DEFINITIONS
+}
+
+
+def validate_tool_arguments(name: Any, arguments: Any) -> bool:
+    if not isinstance(name, str) or not isinstance(arguments, Mapping):
+        return False
+    validator = _TOOL_VALIDATORS.get(name)
+    return validator is not None and validator.is_valid(dict(arguments))
 
 
 def validate_tool_definitions(

@@ -86,6 +86,17 @@ class ActiveAlertsLimitTests(unittest.TestCase):
                 ("revenue", "2025-01-01", "2025-01-03", "High", "Open"),
                 ("traffic", "2025-01-01", "2025-01-02", "Low", "Acknowledged"),
                 ("orders", "2025-01-01", "2025-01-01", "Low", "Resolved"),
+            ] + [
+                (
+                    f"metric_{index}",
+                    "2024-01-01",
+                    "2024-01-01",
+                    "Low",
+                    "Open",
+                )
+                for index in range(
+                    agent_tools.MAX_ACTIVE_ALERT_LIMIT + 5
+                )
             ],
         )
         connection.commit()
@@ -107,6 +118,30 @@ class ActiveAlertsLimitTests(unittest.TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["metric"], "revenue")
+
+    def test_unlimited_alert_query_is_capped(self):
+        result = get_active_alerts()
+
+        self.assertEqual(
+            len(result),
+            agent_tools.MAX_ACTIVE_ALERT_LIMIT,
+        )
+        self.assertEqual(result[0]["metric"], "revenue")
+
+    def test_database_errors_return_controlled_messages(self):
+        with patch.object(
+            agent_tools,
+            "database_connection",
+            side_effect=sqlite3.OperationalError("private database detail"),
+        ):
+            self.assertEqual(
+                get_active_alerts(),
+                {"error": "Unable to retrieve active alerts."},
+            )
+            self.assertEqual(
+                get_anomaly_history("revenue"),
+                {"error": "Database query failed."},
+            )
 
     def test_active_alert_limit_rejects_invalid_values(self):
         invalid_limits = [0, -1, 101, 1.5, True, "2"]

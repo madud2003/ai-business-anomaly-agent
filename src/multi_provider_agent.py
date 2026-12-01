@@ -7,6 +7,10 @@ from jsonschema import Draft202012Validator
 
 from src.agent_logger import logger
 from src.agent_tools import validate_metric
+from src.config import (
+    non_negative_int_setting,
+    positive_int_setting,
+)
 from src.deterministic_fallback import (
     FALLBACK_RESPONSE,
     DeterministicFallback,
@@ -27,19 +31,87 @@ class MultiProviderAgent:
         router: ProviderRouter,
         tool_dispatcher: Callable[[str, dict[str, Any]], Any],
         tool_definitions: Sequence[Mapping[str, Any]] = UNIFIED_TOOL_DEFINITIONS,
-        max_iterations: int = 5,
-        max_history_messages: int = 20,
+        max_iterations: int | None = None,
+        max_history_messages: int | None = None,
         deterministic_fallback: DeterministicFallback | None = None,
+        max_query_chars: int | None = None,
+        max_context_chars: int | None = None,
+        max_tool_calls_per_iteration: int | None = None,
     ):
         if not callable(tool_dispatcher):
             raise TypeError("tool_dispatcher must be callable.")
 
-        if type(max_iterations) is not int or max_iterations < 1:
-            raise ValueError("max_iterations must be a positive integer.")
+        max_iterations = (
+            positive_int_setting(
+                "AGENT_MAX_ITERATIONS",
+                5,
+                maximum=10,
+            )
+            if max_iterations is None
+            else max_iterations
+        )
+        max_history_messages = (
+            non_negative_int_setting(
+                "AGENT_MAX_HISTORY_MESSAGES",
+                20,
+                maximum=100,
+            )
+            if max_history_messages is None
+            else max_history_messages
+        )
+        max_query_chars = (
+            positive_int_setting(
+                "AGENT_MAX_QUERY_CHARS",
+                8000,
+                maximum=32000,
+            )
+            if max_query_chars is None
+            else max_query_chars
+        )
+        max_context_chars = (
+            positive_int_setting(
+                "AGENT_MAX_CONTEXT_CHARS",
+                32000,
+                maximum=128000,
+            )
+            if max_context_chars is None
+            else max_context_chars
+        )
+        max_tool_calls_per_iteration = (
+            positive_int_setting(
+                "AGENT_MAX_TOOL_CALLS_PER_ITERATION",
+                10,
+                maximum=32,
+            )
+            if max_tool_calls_per_iteration is None
+            else max_tool_calls_per_iteration
+        )
 
-        if type(max_history_messages) is not int or max_history_messages < 0:
+        if type(max_iterations) is not int or not 1 <= max_iterations <= 10:
+            raise ValueError("max_iterations must be between 1 and 10.")
+        if (
+            type(max_history_messages) is not int
+            or not 0 <= max_history_messages <= 100
+        ):
             raise ValueError(
-                "max_history_messages must be a non-negative integer."
+                "max_history_messages must be between 0 and 100."
+            )
+        if type(max_query_chars) is not int or not 1 <= max_query_chars <= 32000:
+            raise ValueError("max_query_chars must be between 1 and 32000.")
+        if (
+            type(max_context_chars) is not int
+            or not max_query_chars <= max_context_chars <= 128000
+        ):
+            raise ValueError(
+                "max_context_chars must be at least max_query_chars and "
+                "no more than 128000."
+            )
+        if (
+            type(max_tool_calls_per_iteration) is not int
+            or not 1 <= max_tool_calls_per_iteration <= 32
+        ):
+            raise ValueError(
+                "max_tool_calls_per_iteration must be between 1 and 32."
             )
 
         validate_tool_definitions(tool_definitions)
@@ -49,6 +121,9 @@ class MultiProviderAgent:
         self.tool_definitions = deepcopy(list(tool_definitions))
         self.max_iterations = max_iterations
         self.max_history_messages = max_history_messages
+        self.max_query_chars = max_query_chars
+        self.max_context_chars = max_context_chars
+        self.max_tool_calls_per_iteration = max_tool_calls_per_iteration
         self.deterministic_fallback = (
             deterministic_fallback
             or DeterministicFallback(tool_dispatcher)
@@ -68,15 +143,25 @@ class MultiProviderAgent:
         self,
         user_query: str,
         conversation: Sequence[Mapping[str, Any]] | None = None,
+        system_context: str | None = None,
     ) -> str:
-        return self.run_result(user_query, conversation).content
+        return self.run_result(
+            user_query,
+            conversation,
+            system_context=system_context,
+        ).content
 
     def run_result(
         self,
         user_query: str,
         conversation: Sequence[Mapping[str, Any]] | None = None,
+        system_context: str | None = None,
     ) -> AgentResult:
-        messages = self._build_messages(user_query, conversation)
+        messages = self._build_messages(
+            user_query,
+            conversation,
+            system_context,
+        )
         tool_errors = False
         provider_name = None
 
@@ -92,6 +177,43 @@ class MultiProviderAgent:
             if not isinstance(response, LLMResponse):
                 return self._fallback_result(user_query, response)
 
+            if response.tool_calls is not None and not isinstance(
+                response.tool_calls, list
+            ):
+                logger.warning("Provider returned malformed tool calls.")
+                return AgentResult(
+                    content="The provider returned an invalid tool request.",
+                    source="llm_generated",
+                    status="partial",
+                    provider=response.provider or provider_name,
+                    error_category="TOOL_ERROR",
+                )
+
+            if response.content is not None and not isinstance(
+                response.content,
+                str,
+            ):
+                logger.warning("Provider returned malformed response content.")
+                return AgentResult(
+                    content="The provider returned an invalid response.",
+                    source="llm_generated",
+                    status="partial",
+                    provider=response.provider or provider_name,
+                    error_category="INVALID_RESPONSE",
+                )
+            if (
+                isinstance(response.content, str)
+                and len(response.content) > self.max_context_chars
+            ):
+                logger.warning("Provider response exceeded the size limit.")
+                return AgentResult(
+                    content="The provider response exceeded the size limit.",
+                    source="llm_generated",
+                    status="partial",
+                    provider=response.provider or provider_name,
+                    error_category="INVALID_RESPONSE",
+                )
+
             tool_calls = response.tool_calls or []
 
             if not tool_calls:
@@ -105,13 +227,29 @@ class MultiProviderAgent:
                             "TOOL_ERROR" if tool_errors else None
                         ),
                     )
-
                 logger.warning("Provider returned no text or tool calls.")
                 return AgentResult(
                     content="The agent did not return a response.",
                     source="llm_generated",
                     status="partial",
                     provider=response.provider or provider_name,
+                )
+
+            if len(tool_calls) > self.max_tool_calls_per_iteration:
+                logger.warning(
+                    "Provider exceeded the tool-call limit | count=%s | limit=%s",
+                    len(tool_calls),
+                    self.max_tool_calls_per_iteration,
+                )
+                return AgentResult(
+                    content=(
+                        "The provider requested too many tools in one step. "
+                        "Please refine the request and try again."
+                    ),
+                    source="llm_generated",
+                    status="partial",
+                    provider=response.provider or provider_name,
+                    error_category="TOOL_ERROR",
                 )
 
             provider_name = response.provider or provider_name
@@ -149,11 +287,12 @@ class MultiProviderAgent:
                 self._normalize_tool_call(call, iteration, index)
                 for index, call in enumerate(tool_calls, start=1)
             ]
-            messages.append({
+            assistant_message: dict[str, Any] = {
                 "role": "assistant",
                 "content": response.content,
                 "tool_calls": normalized_calls,
-            })
+            }
+            messages.append(assistant_message)
 
             for call in normalized_calls:
                 result = self._execute_tool_call(call)
@@ -176,9 +315,23 @@ class MultiProviderAgent:
         self,
         user_query: str,
         conversation: Sequence[Mapping[str, Any]] | None,
+        system_context: str | None = None,
     ) -> list[dict[str, Any]]:
         if not isinstance(user_query, str) or not user_query.strip():
             raise ValueError("user_query must be a non-empty string.")
+        if len(user_query) > self.max_query_chars:
+            raise ValueError(
+                f"user_query must not exceed {self.max_query_chars} characters."
+            )
+        if system_context is not None and not isinstance(system_context, str):
+            raise TypeError("system_context must be a string.")
+        if system_context is not None and not system_context.strip():
+            system_context = None
+        system_context_chars = len(system_context) if system_context else 0
+        if len(user_query) + system_context_chars > self.max_context_chars:
+            raise ValueError(
+                "user_query and system_context exceed max_context_chars."
+            )
 
         if conversation is None:
             history = []
@@ -188,8 +341,13 @@ class MultiProviderAgent:
             ):
                 raise TypeError("conversation must be a sequence of messages.")
 
+            recent_conversation = (
+                conversation[-self.max_history_messages:]
+                if self.max_history_messages
+                else ()
+            )
             history = []
-            for message in conversation:
+            for message in recent_conversation:
                 if not isinstance(message, Mapping):
                     raise TypeError("Each conversation message must be a mapping.")
 
@@ -210,16 +368,24 @@ class MultiProviderAgent:
                     "content": content,
                 })
 
-        if self.max_history_messages:
-            history = history[-self.max_history_messages:]
-        else:
-            history = []
+        total_chars = len(user_query) + system_context_chars + sum(
+            len(message["content"])
+            for message in history
+        )
+        while history and total_chars > self.max_context_chars:
+            total_chars -= len(history.pop(0)["content"])
 
-        history.append({
+        messages = (
+            [{"role": "system", "content": system_context}]
+            if system_context
+            else []
+        )
+        messages.extend(history)
+        messages.append({
             "role": "user",
             "content": user_query,
         })
-        return history
+        return messages
 
     def _request(
         self,
@@ -384,7 +550,7 @@ class MultiProviderAgent:
         arguments = tool_call["arguments"]
 
         if name not in self._definitions_by_name:
-            logger.warning("Rejected unallowlisted tool: %s", name)
+            logger.warning("Rejected unallowlisted tool request.")
             return {"error": "Tool is not allowed."}
 
         if not tool_call["arguments_valid"] or not isinstance(arguments, dict):

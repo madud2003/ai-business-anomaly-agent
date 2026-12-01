@@ -81,7 +81,12 @@ class ProviderRouter:
 
             provider_name = item["name"]
             provider = item["provider"]
-            logger.info("Trying provider: %s", provider_name)
+            model_name = getattr(provider, "model_name", None) or "unknown"
+            logger.info(
+                "Trying provider: %s | model=%s",
+                provider_name,
+                model_name,
+            )
             final_error = None
 
             for attempt in range(1, self.retry_policy.max_attempts + 1):
@@ -132,9 +137,15 @@ class ProviderRouter:
                     )
                     final_error = provider_error
                     logger.warning(
-                        "Provider request failed | provider=%s | category=%s | attempt=%s | duration=%.3f seconds",
+                        "Provider request failed | provider=%s | model=%s | category=%s | status=%s | sdk_error_type=%s | attempt=%s | duration=%.3f seconds",
                         provider_name,
+                        model_name,
                         provider_error.category.value,
+                        provider_error.status_code or "unknown",
+                        provider_error.metadata.get(
+                            "sdk_error_type",
+                            "unknown",
+                        ),
                         attempt,
                         time.perf_counter() - attempt_started,
                     )

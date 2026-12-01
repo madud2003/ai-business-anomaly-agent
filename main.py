@@ -1,4 +1,7 @@
-from src.data_loader import load_data
+import sqlite3
+
+from src.config import ConfigurationError
+from src.data_loader import DataLoadError, load_data
 from src.data_validator import validate_data
 from src.metric_analyzer import analyze_metrics
 from src.anomaly_detector import detect_anomalies
@@ -19,11 +22,52 @@ from src.alert_manager import (
     auto_resolve_alerts
 )
 from src.email_notifier import send_anomaly_email
+from src.agent_logger import logger
 
 FILE_PATH = "data/business_metrics.xlsx"
 
+
+def persist_latest_results(hybrid_report):
+    try:
+        initialize_database()
+
+        latest_date = hybrid_report["date"].max()
+        latest_report = hybrid_report[
+            hybrid_report["date"] == latest_date
+        ]
+        flagged = latest_report[
+            latest_report["severity"] != "Normal"
+        ]
+
+        auto_resolve_alerts(flagged["metric"].tolist())
+        save_anomalies(flagged)
+        new_alerts = manage_alerts(flagged)
+
+        for alert in new_alerts:
+            try:
+                send_anomaly_email(alert)
+            except Exception as error:
+                logger.error(
+                    "Email notification failed | metric=%s | error_type=%s",
+                    alert.get("metric", "unknown"),
+                    type(error).__name__,
+                )
+
+        return get_alerts(), new_alerts, get_anomaly_history(), True
+    except (ConfigurationError, OSError, sqlite3.Error) as error:
+        logger.error(
+            "SQLite persistence failed (%s). Continuing with analysis.",
+            type(error).__name__,
+        )
+        return [], [], [], False
+
+
 # 1. Load data
-df = load_data(FILE_PATH)
+try:
+    df = load_data(FILE_PATH)
+except DataLoadError as error:
+    print(f"DATA LOAD ERROR: {error}")
+    raise SystemExit(1) from error
 
 # 2. Validate
 issues = validate_data(df)
@@ -38,7 +82,7 @@ else:
 
 if issues:
     print("\nAnalysis stopped due to data quality issues.")
-    exit()
+    raise SystemExit(1)
 
 # 3. Analyze metrics
 analyzed_df = analyze_metrics(df)
@@ -47,42 +91,13 @@ statistical_report = detect_statistical_anomalies(analyzed_df)
 
 hybrid_report = detect_hybrid_anomalies(analyzed_df)
 
-# Initialize database
-initialize_database()
-
-# Select latest date
-latest_date = hybrid_report["date"].max()
-
-latest_report = hybrid_report[
-    hybrid_report["date"] == latest_date
-]
-
-# Keep only flagged anomalies
-flagged = latest_report[
-    latest_report["severity"] != "Normal"
-]
-
-current_flagged_metrics = flagged["metric"].tolist()
-
-auto_resolve_alerts(current_flagged_metrics)
-
-# Save flagged records
-save_anomalies(flagged)
-
-new_alerts = manage_alerts(flagged)
 print("\nEMAIL NOTIFICATION SYSTEM")
 
-for alert in new_alerts:
-
-    try:
-
-        send_anomaly_email(alert)
-
-    except Exception as error:
-
-        print(f"Failed to send email: {error}")
-
-alerts = get_alerts()
+alerts, new_alerts, history, database_available = persist_latest_results(
+    hybrid_report
+)
+if not database_available:
+    print("SQLite is unavailable; continuing without saved history or alerts.")
 
 print("\n" + "=" * 60)
 print("ACTIVE ALERTS")
@@ -114,9 +129,10 @@ else:
         print("\nMetric:", row["metric"])
         print("Severity:", row["severity"])
 
-print("\nAnomaly records saved to SQLite.")
-
-history = get_anomaly_history()
+if database_available:
+    print("\nAnomaly records saved to SQLite.")
+else:
+    print("\nAnomaly records were not saved.")
 
 print("\n" + "=" * 60)
 print("STORED ANOMALY HISTORY")

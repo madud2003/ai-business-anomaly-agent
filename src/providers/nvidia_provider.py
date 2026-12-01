@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from src.providers.base_provider import BaseLLMProvider
+from src.config import positive_float_setting, positive_float_value
 from src.providers.errors import (
     ErrorCategory,
     ProviderError,
@@ -86,9 +87,20 @@ def _convert_messages(messages):
 
 class NVIDIAProvider(BaseLLMProvider):
 
-    def __init__(self, model_name=None, timeout_seconds=30.0):
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be positive.")
+    def __init__(self, model_name=None, timeout_seconds=None):
+        timeout_seconds = (
+            positive_float_setting(
+                "PROVIDER_TIMEOUT_SECONDS",
+                30.0,
+                maximum=120.0,
+            )
+            if timeout_seconds is None
+            else positive_float_value(
+                "timeout_seconds",
+                timeout_seconds,
+                maximum=120.0,
+            )
+        )
 
         model_name = model_name or os.getenv(
             "NVIDIA_MODEL"

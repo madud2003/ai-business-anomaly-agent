@@ -1,7 +1,25 @@
+import math
 import time
 from collections import deque
 
 from src.providers.errors import ErrorCategory, ProviderError
+
+
+MAX_SUPPRESSION_SECONDS = 2_592_000
+
+
+def _validate_duration(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number.")
+    try:
+        is_finite = math.isfinite(value)
+    except OverflowError:
+        is_finite = False
+    if not is_finite or value < 0 or value > MAX_SUPPRESSION_SECONDS:
+        raise ValueError(
+            f"{name} must be between 0 and {MAX_SUPPRESSION_SECONDS} seconds."
+        )
+    return float(value)
 
 
 class ProviderMonitor:
@@ -14,19 +32,27 @@ class ProviderMonitor:
         rate_limit_cooldown_seconds=60,
         quota_cooldown_seconds=3600,
     ):
-        if type(window_size) is not int or window_size < 1:
-            raise ValueError("window_size must be a positive integer.")
-        if cooldown_seconds < 0:
-            raise ValueError("cooldown_seconds cannot be negative.")
+        if type(window_size) is not int or not 1 <= window_size <= 1000:
+            raise ValueError("window_size must be between 1 and 1000.")
+        cooldown_seconds = _validate_duration(
+            "cooldown_seconds",
+            cooldown_seconds,
+        )
         if (
             type(failover_history_size) is not int
-            or failover_history_size < 1
+            or not 1 <= failover_history_size <= 10000
         ):
             raise ValueError(
-                "failover_history_size must be a positive integer."
+                "failover_history_size must be between 1 and 10000."
             )
-        if rate_limit_cooldown_seconds < 0 or quota_cooldown_seconds < 0:
-            raise ValueError("Suppression durations cannot be negative.")
+        rate_limit_cooldown_seconds = _validate_duration(
+            "rate_limit_cooldown_seconds",
+            rate_limit_cooldown_seconds,
+        )
+        quota_cooldown_seconds = _validate_duration(
+            "quota_cooldown_seconds",
+            quota_cooldown_seconds,
+        )
 
         self.window_size = window_size
         self.cooldown_seconds = cooldown_seconds
@@ -37,6 +63,11 @@ class ProviderMonitor:
         self.failover_history = deque(maxlen=failover_history_size)
 
     def register(self, provider_name, available=True):
+        if not isinstance(provider_name, str) or not provider_name.strip():
+            raise ValueError("provider_name must be a non-empty string.")
+        if type(available) is not bool:
+            raise TypeError("available must be a boolean.")
+
         if provider_name in self.providers:
             self.providers[provider_name]["available"] = available
             return
@@ -62,6 +93,7 @@ class ProviderMonitor:
         }
 
     def record_success(self, provider_name, latency):
+        latency = _validate_duration("latency", latency)
         state = self.providers[provider_name]
 
         timestamp = time.time()
@@ -132,6 +164,7 @@ class ProviderMonitor:
                 self.quota_cooldown_seconds,
                 error.retry_after or 0,
             )
+            duration = min(duration, MAX_SUPPRESSION_SECONDS)
             self.suppress(
                 provider_name,
                 reason=category.value,
@@ -143,6 +176,7 @@ class ProviderMonitor:
                 if error.retry_after is not None
                 else self.rate_limit_cooldown_seconds
             )
+            duration = min(duration, MAX_SUPPRESSION_SECONDS)
             self.suppress(
                 provider_name,
                 reason=category.value,
@@ -158,6 +192,12 @@ class ProviderMonitor:
         permanent: bool = False,
         needs_attention: bool = False,
     ) -> None:
+        if type(permanent) is not bool or type(needs_attention) is not bool:
+            raise TypeError("Suppression flags must be booleans.")
+        duration = _validate_duration(
+            "duration",
+            0.0 if duration is None else duration,
+        )
         reason = ErrorCategory(reason).value
         state = self.providers[provider_name]
         state["suppression_reason"] = reason
@@ -166,7 +206,7 @@ class ProviderMonitor:
         state["suppressed_until"] = (
             None
             if permanent
-            else time.time() + max(0.0, duration or 0.0)
+            else time.time() + duration
         )
 
     def clear_suppression(self, provider_name: str) -> None:

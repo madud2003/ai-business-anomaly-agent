@@ -26,7 +26,7 @@ Excel metrics
 
 AI investigation requests
   -> MultiProviderAgent and allowlisted tool dispatcher
-  -> ProviderRouter (Gemini / NVIDIA), failover and ProviderMonitor
+  -> ProviderRouter (NVIDIA), retry policy and ProviderMonitor
   -> deterministic local fallback when providers are unavailable
 ```
 
@@ -38,9 +38,18 @@ AI investigation requests
 - Deterministic business explanations and insight generation.
 - SQLite persistence for anomaly history and alerts.
 - Alert acknowledgement/resolution and optional SMTP email notifications.
-- Gemini and NVIDIA provider adapters with unified tool schemas, centralized
-  validation/allowlisting, provider routing, monitoring, failover, and
+- NVIDIA provider adapter with unified tool schemas, centralized
+  validation/allowlisting, provider routing, monitoring, retry and
   deterministic fallback.
+
+## Production-readiness status
+
+The project has local reliability safeguards for a portfolio application:
+validated input data, bounded agent and provider operations, parameterized
+SQLite access, controlled tool errors, provider failover, and offline tests.
+It is not a production deployment template: it has no multi-user
+authentication, centralized secrets manager, high-availability database,
+automated backup service, or external monitoring.
 
 ## Technology stack
 
@@ -96,11 +105,34 @@ intend to use:
 cp .env.example .env
 ```
 
-`GEMINI_API_KEY` enables Gemini; `NVIDIA_API_KEY` and `NVIDIA_MODEL` enable
-NVIDIA. Both providers are optional for deterministic analysis and offline
-tests. Email notifications are also optional and require `SMTP_EMAIL`,
+`NVIDIA_API_KEY` and `NVIDIA_MODEL` enable NVIDIA. Set `NVIDIA_MODEL` to an
+exact NVIDIA API Catalog model ID; the example configuration uses
+`nvidia/nemotron-3.5-bolt-e4b`. NVIDIA is optional for deterministic analysis
+and offline tests. Email notifications are also optional and require `SMTP_EMAIL`,
 `SMTP_PASSWORD` (a Gmail app password), and `ALERT_RECEIVER`. Never commit
 `.env` or paste credentials into source code.
+
+Runtime settings have safe defaults and are validated at startup:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ANOMALY_DB_PATH` | `anomaly_history.db` | SQLite database location |
+| `SQLITE_BUSY_TIMEOUT_SECONDS` | `10` | Maximum SQLite lock wait |
+| `PROVIDER_TIMEOUT_SECONDS` | `30` | Provider request timeout; maximum `120` |
+| `PROVIDER_MAX_ATTEMPTS` | `2` | Retry attempts; maximum `5` |
+| `AGENT_MAX_ITERATIONS` | `5` | Agent loop bound; maximum `10` |
+| `AGENT_MAX_HISTORY_MESSAGES` | `20` | Conversation history limit |
+| `AGENT_MAX_QUERY_CHARS` | `8000` | User query character limit |
+| `AGENT_MAX_CONTEXT_CHARS` | `32000` | Combined query/history character limit |
+| `AGENT_MAX_TOOL_CALLS_PER_ITERATION` | `10` | Tool-call batch limit |
+| `AGENT_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
+| `AGENT_LOG_DIR` | `reports` | Rotating application log location |
+
+The agent settings have additional upper bounds; invalid values fail clearly
+rather than silently removing those limits. Provider secrets are not logged.
+Logs are emitted to the console and, when writable, to `agent.log`, rotated at
+2 MB with three backups. If the log directory is unavailable, console logging
+continues with a warning.
 
 The bundled `data/business_metrics.xlsx` is the dashboard input. Running
 `python create_dataset.py` regenerates it with synthetic data.
@@ -112,6 +144,12 @@ Launch the dashboard:
 ```bash
 streamlit run dashboard.py
 ```
+
+The dashboard is organized into Overview, Data, Anomaly Analysis, Business
+Insights, Alerts, AI Agent, and History. It currently uses the bundled sample
+workbook rather than accepting custom uploads. Anomaly explanations distinguish
+measured evidence from unverified hypotheses; AI requests use configured
+providers when available and deterministic local fallback otherwise.
 
 Run the batch analysis and alert pipeline:
 
@@ -131,8 +169,7 @@ requests targeting `main`. It installs the pinned dependencies with Python
 3.12, compiles the Python sources, runs the offline `unittest` suite and
 synthetic evaluation, then builds the Docker image without pushing it. The
 workflow uses blank provider and SMTP credentials; tests and evaluation use
-mocks or local deterministic logic and do not call Gemini, NVIDIA, or email
-services.
+mocks or local deterministic logic and do not call NVIDIA or email services.
 
 Open the repository's **Actions** tab and select **CI** to inspect a run.
 For failures, expand the failed step's log: dependency errors usually indicate
@@ -144,11 +181,11 @@ environment:
 
 ```bash
 ANOMALY_DB_PATH=/tmp/ai-business-anomaly-agent-tests.db \
-GEMINI_API_KEY= NVIDIA_API_KEY= SMTP_EMAIL= SMTP_PASSWORD= ALERT_RECEIVER= \
+NVIDIA_API_KEY= SMTP_EMAIL= SMTP_PASSWORD= ALERT_RECEIVER= \
 python -m unittest discover -s tests -v
 
 ANOMALY_DB_PATH=/tmp/ai-business-anomaly-agent-eval.db \
-GEMINI_API_KEY= NVIDIA_API_KEY= \
+NVIDIA_API_KEY= \
 python -m src.evaluation.evaluator
 
 docker build --tag ai-business-anomaly-agent:ci .
@@ -202,6 +239,23 @@ no longer needed.
 - `ANOMALY_DB_PATH` selects the SQLite location; it defaults to
   `anomaly_history.db` outside Compose for backward compatibility.
 
+The container health check requires both the local Streamlit health endpoint
+and the initialized SQLite schema. It does not contact NVIDIA.
+SQLite uses a bounded busy timeout and serializes alert lifecycle writes; a
+database failure is reported in the dashboard or batch output without
+returning raw database errors to the agent.
+
+Back up SQLite using its online backup command, substituting the configured
+database path as needed:
+
+```bash
+sqlite3 anomaly_history.db ".backup 'anomaly_history-backup.db'"
+```
+
+For Compose, preserve the `anomaly-data` named volume and arrange a separate
+backup of that volume according to the host's backup policy. No automatic
+backup or restore mechanism is provided.
+
 ### Run tests and evaluation in the container
 
 The same image can run offline tests without starting a second service. The
@@ -238,7 +292,7 @@ same offline checks can run locally, in Docker, and on GitHub Actions.
   `docker compose logs app`.
 - The image runs as a non-root user. It contains no local `.env`, database,
   logs, or generated reports; credentials are supplied only at runtime.
-- The health check requests Streamlit's local health endpoint and makes no
+- The health check checks Streamlit and local SQLite only; it makes no
   provider requests.
 
 ## Security considerations
@@ -259,6 +313,9 @@ same offline checks can run locally, in Docker, and on GitHub Actions.
   and real-world detector thresholds require project-specific validation.
 - Provider availability depends on credentials, network access, and quota.
 - The application uses local SQLite storage and has no built-in scheduler.
+- There is no automated backup, multi-user authorization, or centralized
+  operational monitoring; deploy only after adding controls appropriate to
+  the data and environment.
 
 ## Roadmap
 

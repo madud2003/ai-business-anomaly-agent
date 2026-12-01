@@ -17,14 +17,14 @@ def test_provider_router():
 
     # Register providers
     monitor.register("nvidia")
-    monitor.register("gemini")
+    monitor.register("backup")
 
     nvidia = DummyProvider("nvidia")
-    gemini = DummyProvider("gemini")
+    backup = DummyProvider("backup")
 
     providers = {
         "nvidia": nvidia,
-        "gemini": gemini
+        "backup": backup
     }
 
     router = ProviderRouter(
@@ -34,7 +34,7 @@ def test_provider_router():
 
     # Record performance
     monitor.record_success("nvidia", 0.8)
-    monitor.record_success("gemini", 2.0)
+    monitor.record_success("backup", 2.0)
 
     # NVIDIA should be selected
     selected = router.select_provider()
@@ -48,17 +48,17 @@ def test_provider_router():
     monitor.record_failure("nvidia")
     monitor.record_failure("nvidia")
 
-    # Gemini should now be selected
+    # Backup should now be selected
     selected = router.select_provider()
 
-    assert selected.name == "gemini"
+    assert selected.name == "backup"
 
     print("Selected after cooldown:", selected.name)
 
-    # Put Gemini into cooldown too
-    monitor.record_failure("gemini")
-    monitor.record_failure("gemini")
-    monitor.record_failure("gemini")
+    # Put Backup into cooldown too
+    monitor.record_failure("backup")
+    monitor.record_failure("backup")
+    monitor.record_failure("backup")
 
     # No eligible providers
     selected = router.select_provider()

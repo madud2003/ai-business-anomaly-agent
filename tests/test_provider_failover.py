@@ -39,21 +39,21 @@ def test_failover():
     )
 
     monitor.register("nvidia")
-    monitor.register("gemini")
+    monitor.register("backup")
 
     nvidia = DummyProvider(
         "nvidia",
         should_fail=True
     )
 
-    gemini = DummyProvider(
-        "gemini",
+    backup = DummyProvider(
+        "backup",
         should_fail=False
     )
 
     providers = {
         "nvidia": nvidia,
-        "gemini": gemini
+        "backup": backup
     }
 
     router = ProviderRouter(
@@ -70,11 +70,11 @@ def test_failover():
     )
 
     assert result is not None
-    assert result.content == "Response from gemini"
+    assert result.content == "Response from backup"
 
     assert monitor.providers["nvidia"]["failure_count"] == 1
 
-    assert monitor.providers["gemini"]["failure_count"] == 0
+    assert monitor.providers["backup"]["failure_count"] == 0
 
     print("\nFailover successful!")
     print("Response:", result.content)
@@ -88,11 +88,11 @@ def test_all_providers_fail():
     )
 
     monitor.register("nvidia")
-    monitor.register("gemini")
+    monitor.register("backup")
 
     providers = {
         "nvidia": DummyProvider("nvidia", True),
-        "gemini": DummyProvider("gemini", True)
+        "backup": DummyProvider("backup", True)
     }
 
     router = ProviderRouter(

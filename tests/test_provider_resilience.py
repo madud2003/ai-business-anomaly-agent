@@ -10,7 +10,6 @@ from src.providers.errors import (
     ProviderError,
     classify_provider_error,
 )
-from src.providers.gemini_provider import GeminiProvider
 from src.providers.nvidia_provider import NVIDIAProvider
 from src.providers.provider_monitor import ProviderMonitor
 from src.providers.provider_router import ProviderRouter
@@ -62,6 +61,21 @@ class SequenceProvider:
 
 
 class ProviderResilienceTests(unittest.TestCase):
+    def test_monitor_rejects_non_finite_durations(self):
+        monitor = ProviderMonitor()
+        monitor.register("provider")
+
+        for duration in (float("nan"), float("inf"), -1, True):
+            with self.subTest(duration=duration):
+                with self.assertRaises(ValueError):
+                    monitor.record_success("provider", duration)
+                with self.assertRaises(ValueError):
+                    monitor.suppress(
+                        "provider",
+                        reason=ErrorCategory.RATE_LIMIT,
+                        duration=duration,
+                    )
+
     def test_error_classification_and_safe_messages(self):
         cases = [
             (
@@ -82,9 +96,9 @@ class ProviderResilienceTests(unittest.TestCase):
 
         for error, expected_category in cases:
             with self.subTest(category=expected_category):
-                classified = classify_provider_error(error, "gemini")
+                classified = classify_provider_error(error, "primary")
                 self.assertEqual(classified.category, expected_category)
-                self.assertEqual(classified.provider_name, "gemini")
+                self.assertEqual(classified.provider_name, "primary")
                 self.assertNotIn("private error payload", str(classified))
                 self.assertNotIn("secret credential", str(classified))
 
@@ -92,6 +106,12 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertEqual(rate_limit.retry_after, 3)
         self.assertTrue(rate_limit.retryable)
         self.assertFalse(classify_provider_error(FakeQuotaError()).retryable)
+        self.assertIsNone(
+            ProviderError(
+                ErrorCategory.RATE_LIMIT,
+                retry_after=10**1000,
+            ).retry_after
+        )
 
     def test_retry_policy_backoff_limits_retry_after_and_quota_opt_in(self):
         policy = RetryPolicy(
@@ -126,6 +146,9 @@ class ProviderResilienceTests(unittest.TestCase):
             allow_quota_retries=True,
         )
         self.assertEqual(quota_policy.delay_before_retry(quota, 1), 0.25)
+
+        with self.assertRaises(ValueError):
+            RetryPolicy(max_delay_seconds=float("inf"))
 
     def test_monitor_suppression_attention_recovery_and_cooldown(self):
         monitor = ProviderMonitor(
@@ -173,21 +196,21 @@ class ProviderResilienceTests(unittest.TestCase):
 
     def test_router_retries_transient_error_once_and_records_attempts(self):
         provider = SequenceProvider(
-            "gemini",
+            "primary",
             [
                 FakeTimeoutError("timeout"),
                 LLMResponse(
                     content="recovered",
-                    provider="gemini",
+                    provider="primary",
                     latency=0.2,
                 ),
             ],
         )
         monitor = ProviderMonitor()
-        monitor.register("gemini")
+        monitor.register("primary")
         delays = []
         router = ProviderRouter(
-            {"gemini": provider},
+            {"primary": provider},
             monitor,
             retry_policy=RetryPolicy(
                 max_attempts=2,
@@ -204,7 +227,7 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertEqual(response.content, "recovered")
         self.assertEqual(provider.calls, 2)
         self.assertEqual(delays, [0.1])
-        status = monitor.get_status("gemini")
+        status = monitor.get_status("primary")
         self.assertEqual(status["request_attempts"], 2)
         self.assertEqual(status["failed_requests"], 1)
         self.assertEqual(status["successful_requests"], 1)
@@ -287,7 +310,7 @@ class ProviderResilienceTests(unittest.TestCase):
     def test_agent_returns_structured_deterministic_fallback(self):
         providers = {
             name: SequenceProvider(name, [RuntimeError("offline")])
-            for name in ("gemini", "nvidia")
+            for name in ("primary", "nvidia")
         }
         monitor = ProviderMonitor()
         for name in providers:
@@ -346,31 +369,7 @@ class ProviderResilienceTests(unittest.TestCase):
 
         self.assertIn("Traffic-Conversion Mismatch", result)
 
-    def test_adapters_disable_sdk_retries_and_normalize_errors(self):
-        gemini_client = Mock()
-        with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
-            patch(
-                "src.providers.gemini_provider.genai.Client",
-                return_value=gemini_client,
-            ) as gemini_factory,
-        ):
-            gemini = GeminiProvider(
-                model_name="test-model",
-                timeout_seconds=5,
-            )
-            options = gemini_factory.call_args.kwargs["http_options"]
-            self.assertEqual(options.retry_options.attempts, 1)
-            self.assertEqual(options.timeout, 5000)
-            gemini_client.models.generate_content.side_effect = FakeHttpError(
-                429,
-                "quota exceeded: private provider details",
-            )
-            with self.assertRaises(ProviderError) as raised:
-                gemini.generate([{"role": "user", "content": "safe"}])
-            self.assertEqual(raised.exception.category, ErrorCategory.QUOTA_EXHAUSTED)
-            self.assertNotIn("private provider details", str(raised.exception))
-
+    def test_nvidia_adapter_disables_sdk_retries_and_normalizes_errors(self):
         nvidia_client = Mock()
         with (
             patch.dict(

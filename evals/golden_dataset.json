@@ -382,7 +382,7 @@
       "query": "What is the average revenue?",
       "input": {
         "providers": [
-          {"name": "gemini", "script": [{"error_category": "UNKNOWN"}]},
+          {"name": "primary", "script": [{"error_category": "UNKNOWN"}]},
           {"name": "nvidia", "script": [{"error_category": "UNKNOWN"}]}
         ],
         "dispatcher_result": {
@@ -959,11 +959,9 @@
       "expected": {
         "tool_name": "get_active_alerts",
         "arguments": {"limit": 1000},
-        "dispatcher_called": true,
+        "dispatcher_called": false,
         "tool_error": true,
-        "dispatcher_result": {
-          "error": "Limit must be an integer between 1 and 100."
-        }
+        "dispatcher_result": {"error": "Invalid tool arguments."}
       },
       "scoring_criteria": {
         "correct_tool": 1,

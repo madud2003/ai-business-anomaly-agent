@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 
 REQUIRED_COLUMNS = [
@@ -14,6 +15,16 @@ REQUIRED_COLUMNS = [
 def validate_data(df):
 
     issues = []
+
+    if not isinstance(df, pd.DataFrame):
+        return ["Input data must be a pandas DataFrame."]
+
+    if df.empty:
+        return ["Dataset is empty."]
+
+    duplicate_columns = df.columns[df.columns.duplicated()].tolist()
+    if duplicate_columns:
+        return [f"Duplicate columns: {duplicate_columns}"]
 
     # 1. Check required columns
     missing_columns = [
@@ -47,10 +58,14 @@ def validate_data(df):
         )
 
     # 4. Validate date column
-    invalid_dates = pd.to_datetime(
-        df["date"],
-        errors="coerce"
-    ).isna().sum()
+    try:
+        invalid_dates = pd.to_datetime(
+            df["date"],
+            errors="coerce",
+            utc=True,
+        ).isna().sum()
+    except (TypeError, ValueError):
+        invalid_dates = len(df)
 
     if invalid_dates > 0:
         issues.append(
@@ -67,10 +82,30 @@ def validate_data(df):
         "refunds"
     ]
 
+    numeric_values = {}
     for column in numeric_columns:
+        values = pd.to_numeric(df[column], errors="coerce")
+        numeric_values[column] = values
+
+        invalid_numeric_count = (df[column].notna() & values.isna()).sum()
+        if invalid_numeric_count > 0:
+            issues.append(
+                f"{column}: {invalid_numeric_count} non-numeric values"
+            )
+
+        finite_values = np.isfinite(
+            values.to_numpy(dtype=float, na_value=np.nan)
+        )
+        non_finite_count = (
+            values.notna().to_numpy() & ~finite_values
+        ).sum()
+        if non_finite_count > 0:
+            issues.append(
+                f"{column}: {non_finite_count} non-finite values"
+            )
 
         negative_count = (
-            df[column] < 0
+            values < 0
         ).sum()
 
         if negative_count > 0:
@@ -80,8 +115,8 @@ def validate_data(df):
 
     # 6. Validate conversion rate
     invalid_conversion = (
-        (df["conversion_rate"] > 100) |
-        (df["conversion_rate"] < 0)
+        (numeric_values["conversion_rate"] > 100) |
+        (numeric_values["conversion_rate"] < 0)
     ).sum()
 
     if invalid_conversion > 0:
@@ -91,7 +126,7 @@ def validate_data(df):
 
     # 7. Validate traffic
     zero_traffic = (
-        df["traffic"] == 0
+        numeric_values["traffic"] == 0
     ).sum()
 
     if zero_traffic > 0:
@@ -101,7 +136,7 @@ def validate_data(df):
 
     # 8. Validate orders
     non_integer_orders = (
-        df["orders"] % 1 != 0
+        numeric_values["orders"] % 1 != 0
     ).sum()
 
     if non_integer_orders > 0:

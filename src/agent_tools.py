@@ -3,7 +3,14 @@ import pandas as pd
 import time
 
 from src.agent_logger import logger
-from src.database import DB_PATH
+from src.config import ConfigurationError
+from src.database import DB_PATH, database_connection
+from src.providers.unified_tools import (
+    ALLOWED_TOOL_NAMES,
+    MAX_ACTIVE_ALERT_LIMIT,
+    MAX_ANOMALY_HISTORY_LIMIT,
+    validate_tool_arguments,
+)
 
 ALLOWED_METRICS = {
     "revenue",
@@ -13,9 +20,6 @@ ALLOWED_METRICS = {
     "marketing_spend",
     "refunds"
 }
-
-MAX_ACTIVE_ALERT_LIMIT = 100
-
 
 def validate_metric(metric):
 
@@ -29,16 +33,18 @@ def get_anomaly_history(metric: str, limit: int = 10):
     if not validate_metric(metric):
         return {"error": "Unsupported metric."}
 
+    if (
+        type(limit) is not int
+        or not 1 <= limit <= MAX_ANOMALY_HISTORY_LIMIT
+    ):
+        return {
+            "error": (
+                "Limit must be an integer between 1 and "
+                f"{MAX_ANOMALY_HISTORY_LIMIT}."
+            )
+        }
+
     try:
-        limit = int(limit)
-    except (TypeError, ValueError):
-        return {"error": "Limit must be an integer."}
-
-    limit = max(1, min(limit, 20))
-
-    try:
-        connection = sqlite3.connect(DB_PATH)
-
         query = """
             SELECT date, metric, current_value, baseline,
                    percentage_deviation, zscore,
@@ -49,25 +55,23 @@ def get_anomaly_history(metric: str, limit: int = 10):
             LIMIT ?
         """
 
-        df = pd.read_sql_query(
-            query,
-            connection,
-            params=(metric, limit)
-        )
-
-        connection.close()
+        with database_connection(DB_PATH) as connection:
+            df = pd.read_sql_query(
+                query,
+                connection,
+                params=(metric, limit)
+            )
 
         return df.to_dict(orient="records")
 
-    except sqlite3.Error as error:
-
+    except (ConfigurationError, OSError, sqlite3.Error) as error:
+        logger.error(
+            "Anomaly history query failed (%s).",
+            type(error).__name__,
+        )
         return {
             "error": "Database query failed.",
-            "details": str(error)
         }
-
-DATA_PATH = "data/business_metrics.xlsx"
-
 
 DATA_PATH = "data/business_metrics.xlsx"
 
@@ -111,7 +115,11 @@ def get_metric_summary(metric: str):
             "error": "Business dataset was not found."
         }
 
-    except Exception:
+    except Exception as error:
+        logger.error(
+            "Metric summary failed (%s).",
+            type(error).__name__,
+        )
 
         return {
             "error": "Unable to calculate metric summary."
@@ -119,7 +127,8 @@ def get_metric_summary(metric: str):
 
 def get_active_alerts(limit=None):
 
-    if limit is not None and (
+    limit = MAX_ACTIVE_ALERT_LIMIT if limit is None else limit
+    if (
         type(limit) is not int
         or limit < 1
         or limit > MAX_ACTIVE_ALERT_LIMIT
@@ -131,11 +140,7 @@ def get_active_alerts(limit=None):
             )
         }
 
-    connection = None
     try:
-
-        connection = sqlite3.connect(DB_PATH)
-
         query = """
             SELECT metric, first_detected,
                    last_detected, severity, status
@@ -144,16 +149,13 @@ def get_active_alerts(limit=None):
             ORDER BY last_detected DESC
         """
 
-        cursor = connection.cursor()
-        if limit is None:
-            cursor.execute(query)
-        else:
+        with database_connection(DB_PATH) as connection:
+            cursor = connection.cursor()
             cursor.execute(
                 query + " LIMIT ?",
                 (limit,)
             )
-
-        rows = cursor.fetchall()
+            rows = cursor.fetchall()
 
         columns = [
             "metric",
@@ -170,21 +172,31 @@ def get_active_alerts(limit=None):
 
         return result
 
-    except sqlite3.Error:
+    except (ConfigurationError, OSError, sqlite3.Error) as error:
+        logger.error(
+            "Active alert query failed (%s).",
+            type(error).__name__,
+        )
 
         return {
             "error": "Unable to retrieve active alerts."
         }
-    finally:
-        if connection is not None:
-            connection.close()
 
 def execute_tool(function_name, arguments):
 
-    logger.info(
-        "Tool requested: %s",
-        function_name
-    )
+    if not isinstance(function_name, str) or function_name not in ALLOWED_TOOL_NAMES:
+        logger.warning("Rejected unknown tool request.")
+        return {"error": "Tool not permitted."}
+
+    if not validate_tool_arguments(function_name, arguments):
+        logger.warning(
+            "Rejected invalid arguments for tool: %s",
+            function_name,
+        )
+        return {"error": "Invalid tool arguments."}
+
+    arguments = dict(arguments)
+    logger.info("Tool requested: %s", function_name)
 
     start_time = time.perf_counter()
 
@@ -210,15 +222,7 @@ def execute_tool(function_name, arguments):
             )
 
         else:
-
-            logger.warning(
-                "Rejected unknown tool: %s",
-                function_name
-            )
-
-            return {
-                "error": "Tool not permitted."
-            }
+            return {"error": "Tool not permitted."}
 
         elapsed = time.perf_counter() - start_time
 
@@ -240,14 +244,15 @@ def execute_tool(function_name, arguments):
 
         return result
 
-    except Exception:
+    except Exception as error:
 
         elapsed = time.perf_counter() - start_time
 
-        logger.exception(
-            "Tool execution failed: %s | %.3f seconds",
+        logger.error(
+            "Tool execution failed | tool=%s | error_type=%s | duration=%.3f seconds",
             function_name,
-            elapsed
+            type(error).__name__,
+            elapsed,
         )
 
         return {

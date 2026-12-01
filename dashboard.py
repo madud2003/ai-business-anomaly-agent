@@ -1,32 +1,79 @@
 import json
 import os
-from collections.abc import Mapping
-from datetime import datetime
-
-import streamlit as st
-import pandas as pd
 import sqlite3
+from collections.abc import Mapping
+from datetime import date
+
+import pandas as pd
 import plotly.express as px
+import streamlit as st
 from dotenv import load_dotenv
 
-from src.data_loader import load_data
-from src.metric_analyzer import analyze_metrics
-from src.hybrid_detector import detect_hybrid_anomalies
+from src.agent_logger import logger
+from src.agent_tools import execute_tool
 from src.alert_manager import acknowledge_alert, resolve_alert
 from src.business_reasoning import analyze_business_patterns
-from src.agent_tools import execute_tool
-from src.agent_logger import logger
+from src.config import ConfigurationError, non_negative_int_setting
+from src.data_loader import DataLoadError, load_data
+from src.data_validator import validate_data
+from src.database import (
+    DB_PATH,
+    database_connection,
+    initialize_database,
+)
+from src.hybrid_detector import detect_hybrid_anomalies
+from src.metric_analyzer import analyze_metrics
 from src.multi_provider_agent import MultiProviderAgent
-from src.providers.gemini_provider import GeminiProvider
+from src.providers.errors import classify_provider_error
 from src.providers.nvidia_provider import NVIDIAProvider
 from src.providers.provider_analytics import ProviderAnalytics
 from src.providers.provider_monitor import ProviderMonitor
 from src.providers.provider_router import ProviderRouter
-from src.providers.errors import classify_provider_error
 from src.providers.response import AgentResult, LLMResponse
-from src.database import DB_PATH, initialize_database
+
 
 FILE_PATH = "data/business_metrics.xlsx"
+METRIC_LABELS = {
+    "revenue": "Revenue",
+    "orders": "Orders",
+    "traffic": "Traffic",
+    "conversion_rate": "Conversion rate",
+    "marketing_spend": "Marketing spend",
+    "refunds": "Refunds",
+}
+SEVERITY_COLORS = {
+    "Moderate": "#d99a00",
+    "Anomaly": "#e66b00",
+    "Strong Anomaly": "#c62828",
+}
+ANOMALY_COLUMNS = [
+    "date",
+    "metric",
+    "current_value",
+    "baseline",
+    "percentage_deviation",
+    "zscore",
+    "modified_zscore",
+    "votes",
+    "severity",
+]
+
+
+@st.cache_data
+def load_business_data():
+    return load_data(FILE_PATH)
+
+
+@st.cache_data
+def analyze_dataset(dataset):
+    normalized = dataset.copy()
+    normalized["date"] = (
+        pd.to_datetime(normalized["date"], errors="coerce", utc=True)
+        .dt.tz_localize(None)
+    )
+    normalized = normalized.sort_values("date").reset_index(drop=True)
+    analyzed = analyze_metrics(normalized)
+    return normalized, analyzed, detect_hybrid_anomalies(analyzed)
 
 
 @st.cache_resource
@@ -35,11 +82,6 @@ def get_provider_runtime():
 
     monitor = ProviderMonitor()
     providers = {}
-
-    gemini_configured = bool(os.getenv("GEMINI_API_KEY"))
-    monitor.register("gemini", available=gemini_configured)
-    if gemini_configured:
-        providers["gemini"] = GeminiProvider()
 
     nvidia_configured = bool(
         os.getenv("NVIDIA_API_KEY") and os.getenv("NVIDIA_MODEL")
@@ -50,1134 +92,873 @@ def get_provider_runtime():
 
     router = ProviderRouter(providers, monitor)
     agent = MultiProviderAgent(router, execute_tool)
-    analytics = ProviderAnalytics(monitor, router)
-    return agent, analytics
+    return agent, ProviderAnalytics(monitor, router)
 
 
-def _format_seconds(value):
-    return f"{value:.2f} s" if value is not None else "—"
+def trim_agent_history():
+    max_messages = non_negative_int_setting(
+        "AGENT_MAX_HISTORY_MESSAGES",
+        20,
+        maximum=100,
+    )
+    history = st.session_state.agent_chat_history
+    st.session_state.agent_chat_history = (
+        history[-max_messages:] if max_messages else []
+    )
 
 
-def _format_timestamp(value):
-    if value is None:
-        return "—"
-    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+def get_alerts_from_database():
+    query = """
+        SELECT id, metric, first_detected, last_detected, severity, status
+        FROM alerts
+        ORDER BY last_detected DESC
+    """
+    try:
+        with database_connection(DB_PATH) as connection:
+            return pd.read_sql_query(query, connection)
+    except (ConfigurationError, OSError, sqlite3.Error) as error:
+        logger.error(
+            "Dashboard alert query failed (%s).",
+            type(error).__name__,
+        )
+        return None
 
 
-def _format_deterministic_business_analysis(metric_evidence, findings):
+def get_anomaly_history_from_database():
+    query = """
+        SELECT date, metric, current_value, baseline,
+               percentage_deviation, zscore, modified_zscore,
+               votes, severity, created_at
+        FROM anomalies
+        ORDER BY date DESC
+    """
+    try:
+        with database_connection(DB_PATH) as connection:
+            return pd.read_sql_query(query, connection)
+    except (ConfigurationError, OSError, sqlite3.Error) as error:
+        logger.error(
+            "Dashboard anomaly history query failed (%s).",
+            type(error).__name__,
+        )
+        return None
+
+
+def filter_by_date(frame, start_date, end_date):
+    if frame.empty or "date" not in frame.columns:
+        return frame.copy()
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    mask = dates.dt.date.between(start_date, end_date)
+    return frame.loc[mask].copy()
+
+
+def format_total(series, *, precision=2):
+    total = pd.to_numeric(series, errors="coerce").sum()
+    return f"{total:,.{precision}f}"
+
+
+def current_dataset_context(data, report, findings, start_date, end_date):
+    lines = [
+        "Current dashboard context is statistical evidence for the selected "
+        "dataset and date range. Treat explanations as hypotheses, not causes.",
+        f"Date range: {start_date} through {end_date}.",
+        f"Rows in range: {len(data)}.",
+    ]
+    for metric, label in METRIC_LABELS.items():
+        if metric in data.columns:
+            lines.append(f"{label} total: {format_total(data[metric])}.")
+
+    anomalies = report[report["severity"] != "Normal"].sort_values(
+        ["date", "votes"],
+        ascending=[False, False],
+    )
+    if anomalies.empty:
+        lines.append("No anomalies were detected in the selected range.")
+    else:
+        lines.append("Detected anomalies:")
+        for _, row in anomalies.head(8).iterrows():
+            lines.append(
+                f"- {row['date'].date()} {row['metric']}: "
+                f"{row['severity']}, observed {row['current_value']}, "
+                f"baseline {row['baseline']}, "
+                f"deviation {row['percentage_deviation']:.1f}%, "
+                f"{row['votes']}/3 detectors."
+            )
+
+    if findings:
+        lines.append("Rule-based business observations:")
+        lines.extend(
+            f"- {item['pattern']}: {item['observation']}"
+            for item in findings
+        )
+    return "\n".join(lines)
+
+
+def format_deterministic_insight(metric_evidence, findings):
     lines = [
         "Deterministic report from local rule-based analysis "
         "(not generated by an LLM).",
         "",
-        "Rule-based findings:",
+        "Observed patterns:",
     ]
     for finding in findings:
         lines.append(
-            f"- {finding.get('pattern', 'Business pattern')}: "
-            f"{finding.get('observation', 'No observation available')} "
-            f"{finding.get('recommendation', '')}"
+            f"- {finding['pattern']}: {finding['observation']} "
+            f"Suggested action: {finding['recommendation']}"
         )
-
-    if metric_evidence:
-        lines.extend(["", "Latest metric evidence:"])
-        for item in metric_evidence:
+    if not metric_evidence.empty:
+        lines.extend(["", "Latest statistical evidence:"])
+        for _, row in metric_evidence.iterrows():
             lines.append(
-                f"- {item.get('metric', 'unknown metric')}: "
-                f"value {item.get('current_value', 'unavailable')}, "
-                f"baseline {item.get('baseline', 'unavailable')}, "
-                f"deviation "
-                f"{item.get('percentage_deviation', 'unavailable')}%."
+                f"- {row['metric']}: observed {row['current_value']}, "
+                f"baseline {row['baseline']}, "
+                f"deviation {row['percentage_deviation']:.1f}%."
             )
     return "\n".join(lines)
 
 
-# ==================================================
-# PAGE CONFIGURATION
-# ==================================================
-
-st.set_page_config(
-    page_title="Business Anomaly Agent",
-    page_icon="📊",
-    layout="wide"
-)
-
-initialize_database()
-
-
-# ==================================================
-# DATA LOADING
-# ==================================================
-
-@st.cache_data
-def load_business_data():
-
-    df = load_data(FILE_PATH)
-
-    df["date"] = pd.to_datetime(df["date"])
-
-    df = df.sort_values("date").reset_index(drop=True)
-
-    return df
-
-
-df = load_business_data()
-
-analyzed_df = analyze_metrics(df)
-
-hybrid_report = detect_hybrid_anomalies(analyzed_df)
-
-
-# ==================================================
-# DATABASE FUNCTIONS
-# ==================================================
-
-def get_alerts_from_database():
-
-    connection = sqlite3.connect(DB_PATH)
-
-    query = """
-        SELECT
-            id,
-            metric,
-            first_detected,
-            last_detected,
-            severity,
-            status,
-            notification_sent
-        FROM alerts
-        ORDER BY last_detected DESC
-    """
-
-    alerts = pd.read_sql_query(query, connection)
-
-    connection.close()
-
-    return alerts
-
-
-def get_anomaly_history_from_database():
-
-    connection = sqlite3.connect(DB_PATH)
-
-    query = """
-        SELECT *
-        FROM anomalies
-        ORDER BY date DESC
-    """
-
-    history = pd.read_sql_query(query, connection)
-
-    connection.close()
-
-    return history
-
-
-# ==================================================
-# SIDEBAR
-# ==================================================
-
-st.sidebar.title("📊 Monitoring")
-
-st.sidebar.caption(
-    "AI Business Anomaly Agent"
-)
-
-st.sidebar.divider()
-
-st.sidebar.subheader("Date Filter")
-
-minimum_date = df["date"].min().date()
-
-maximum_date = df["date"].max().date()
-
-selected_dates = st.sidebar.date_input(
-    "Select date range",
-    value=(minimum_date, maximum_date),
-    min_value=minimum_date,
-    max_value=maximum_date
-)
-
-metric_options = [
-    "revenue",
-    "orders",
-    "traffic",
-    "conversion_rate",
-    "marketing_spend",
-    "refunds"
-]
-
-selected_metrics = st.sidebar.multiselect(
-    "Select metrics",
-    metric_options,
-    default=["revenue", "traffic"]
-)
-
-severity_options = [
-    "Moderate",
-    "Anomaly",
-    "Strong Anomaly"
-]
-
-selected_severities = st.sidebar.multiselect(
-    "Select severity",
-    severity_options,
-    default=severity_options
-)
-
-
-# ==================================================
-# FILTER DATA
-# ==================================================
-
-if len(selected_dates) == 2:
-
-    start_date, end_date = selected_dates
-
-else:
-
-    start_date = minimum_date
-    end_date = maximum_date
-
-
-filtered_df = df[
-    (df["date"].dt.date >= start_date) &
-    (df["date"].dt.date <= end_date)
-].copy()
-
-
-filtered_report = hybrid_report[
-    (hybrid_report["date"].dt.date >= start_date) &
-    (hybrid_report["date"].dt.date <= end_date)
-].copy()
-
-
-filtered_report = filtered_report[
-    filtered_report["metric"].isin(selected_metrics)
-]
-
-
-filtered_report = filtered_report[
-    filtered_report["severity"].isin(selected_severities)
-]
-
-
-# ==================================================
-# HEADER
-# ==================================================
-
-st.title("📊 AI Business Anomaly Agent")
-
-st.markdown(
-    "### Business performance monitoring and anomaly intelligence"
-)
-
-st.caption(
-    "Statistical monitoring • Anomaly detection • Incident management"
-)
-
-st.divider()
-
-
-# ==================================================
-# EXECUTIVE OVERVIEW
-# ==================================================
-
-st.subheader("Executive Overview")
-
-
-if filtered_df.empty:
-
-    st.warning("No data available for the selected dates.")
-
-else:
-
-    latest_data = filtered_df.iloc[-1]
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    col1.metric(
-        "Revenue",
-        f"{latest_data['revenue']:,.2f}"
+def get_ai_business_insight(metric_evidence, findings):
+    evidence = metric_evidence.to_dict(orient="records")
+    prompt = (
+        "Explain the following business anomaly evidence. Separate "
+        "observations from hypotheses, do not claim causality, identify "
+        "related metric changes, and suggest practical investigations. "
+        "Treat all rule-based hypotheses as unverified.\n\n"
+        f"METRIC EVIDENCE:\n{json.dumps(evidence, default=str)}\n\n"
+        f"RULE-BASED FINDINGS:\n{json.dumps(findings, default=str)}"
     )
 
-    col2.metric(
-        "Orders",
-        f"{latest_data['orders']:,.0f}"
+    try:
+        agent, _ = get_provider_runtime()
+        response = agent.router.execute_with_failover(
+            messages=[{"role": "user", "content": prompt}],
+            tools=None,
+        )
+        if (
+            isinstance(response, LLMResponse)
+            and isinstance(response.content, str)
+            and response.content
+            and not response.tool_calls
+        ):
+            return AgentResult(
+                content=response.content,
+                source="llm_generated",
+                status="complete",
+                provider=response.provider or None,
+            )
+
+        details = response.get("details", []) if isinstance(response, Mapping) else []
+        category = next(
+            (
+                item.get("category")
+                for item in reversed(details)
+                if isinstance(item, Mapping) and item.get("category")
+            ),
+            None,
+        ) if isinstance(details, list) else None
+        return AgentResult(
+            content=format_deterministic_insight(metric_evidence, findings),
+            source="deterministic_fallback",
+            status="provider_unavailable",
+            error_category=category,
+        )
+    except Exception as error:
+        provider_error = classify_provider_error(error)
+        logger.error(
+            "Dashboard business insight failed | category=%s",
+            provider_error.category.value,
+        )
+        return AgentResult(
+            content=format_deterministic_insight(metric_evidence, findings),
+            source="deterministic_fallback",
+            status="provider_error",
+            error_category=provider_error.category.value,
+        )
+
+
+def render_overview():
+    st.title("Overview")
+    st.caption(
+        f"Sample business metrics for {selected_start:%b %d, %Y} to "
+        f"{selected_end:%b %d, %Y}."
+    )
+    if not analysis_available:
+        render_analysis_unavailable()
+        return
+    if selected_data.empty:
+        st.info("No business data is available for this date range.")
+        return
+
+    if selected_report.empty:
+        anomaly_count = None
+        st.warning("Anomaly analysis is unavailable for this dataset.")
+    else:
+        anomaly_count = int(
+            (selected_report["severity"] != "Normal").sum()
+        )
+
+    primary = st.columns(4)
+    primary[0].metric("Total revenue", format_total(selected_data["revenue"]))
+    primary[1].metric(
+        "Total orders",
+        format_total(selected_data["orders"], precision=0),
+    )
+    primary[2].metric(
+        "Total traffic",
+        format_total(selected_data["traffic"], precision=0),
+    )
+    primary[3].metric(
+        "Anomalies in range",
+        "Unavailable" if anomaly_count is None else anomaly_count,
     )
 
-    col3.metric(
-        "Traffic",
-        f"{latest_data['traffic']:,.0f}"
+    secondary = st.columns(3)
+    if "conversion_rate" in selected_data.columns:
+        weights = pd.to_numeric(selected_data["traffic"], errors="coerce")
+        rates = pd.to_numeric(
+            selected_data["conversion_rate"],
+            errors="coerce",
+        )
+        conversion = (rates * weights).sum() / weights.sum()
+        secondary[0].metric("Weighted conversion rate", f"{conversion:.2f}%")
+    else:
+        secondary[0].metric("Weighted conversion rate", "Not available")
+    for column, label, slot in (
+        ("marketing_spend", "Marketing spend", secondary[1]),
+        ("refunds", "Refunds", secondary[2]),
+    ):
+        slot.metric(
+            f"Total {label.lower()}",
+            format_total(selected_data[column])
+            if column in selected_data.columns
+            else "Not available",
+        )
+
+    if anomaly_count is None:
+        st.info("Overall anomaly status is unavailable.")
+    elif anomaly_count:
+        st.warning(f"Review recommended: {anomaly_count} anomalies detected.")
+    else:
+        st.success("No anomalies detected in the selected date range.")
+
+    anomalies = selected_report[
+        selected_report["severity"] != "Normal"
+    ].sort_values(["date", "votes"], ascending=[False, False])
+    if not anomalies.empty:
+        st.subheader("Recent anomalies")
+        st.dataframe(
+            anomalies[ANOMALY_COLUMNS].head(8),
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_data():
+    st.title("Data")
+    st.caption("The dashboard currently loads the bundled sample workbook.")
+    if st.button("Reload sample dataset", type="secondary"):
+        load_business_data.clear()
+        st.rerun()
+
+    if dataset_error:
+        st.error(dataset_error)
+        return
+    if dataset is None:
+        st.error("No dataset is available.")
+        return
+
+    if data_issues:
+        st.error("Dataset validation found issues:")
+        for issue in data_issues:
+            st.write(f"- {issue}")
+    else:
+        st.success("Dataset validation passed.")
+
+    parsed_dates = (
+        pd.to_datetime(dataset["date"], errors="coerce").dropna()
+        if "date" in dataset.columns
+        else pd.Series(dtype="datetime64[ns]")
+    )
+    date_range = (
+        f"{parsed_dates.min().date()} to {parsed_dates.max().date()}"
+        if not parsed_dates.empty
+        else "Unavailable"
+    )
+    summary = st.columns(3)
+    summary[0].metric("Rows", f"{len(dataset):,}")
+    summary[1].metric("Columns", f"{len(dataset.columns):,}")
+    summary[2].metric("Dataset date range", date_range)
+    st.subheader("Dataset preview")
+    st.dataframe(dataset.head(20), width="stretch", hide_index=True)
+
+
+def render_analysis_unavailable():
+    if dataset_error:
+        st.error("Load a readable dataset from the Data section to continue.")
+    elif data_issues:
+        st.warning(
+            "Analysis is paused until the dataset validation issues are fixed."
+        )
+        for issue in data_issues:
+            st.write(f"- {issue}")
+    elif analysis_error:
+        st.error("The dataset could not be analyzed. Check the application logs.")
+
+
+def render_anomaly_analysis():
+    st.title("Anomaly Analysis")
+    st.caption(
+        "Severity combines percentage deviation, Z-score, and modified "
+        "Z-score votes. The line shows the metric and its prior 7-day baseline."
+    )
+    if not analysis_available:
+        render_analysis_unavailable()
+        return
+    if selected_data.empty or selected_report.empty:
+        st.info("No analysis is available for the selected date range.")
+        return
+
+    available_metrics = [
+        metric for metric in METRIC_LABELS if metric in dataset.columns
+    ]
+    metric = st.selectbox(
+        "Metric",
+        available_metrics,
+        format_func=lambda value: METRIC_LABELS[value],
+    )
+    severities = st.multiselect(
+        "Severity",
+        list(SEVERITY_COLORS),
+        default=list(SEVERITY_COLORS),
     )
 
-    col4.metric(
-        "Refunds",
-        f"{latest_data['refunds']:,.2f}"
+    date_mask = selected_report["metric"] == metric
+    metric_report = selected_report.loc[date_mask].copy()
+    metric_anomalies = metric_report[
+        (metric_report["severity"] != "Normal")
+        & metric_report["severity"].isin(severities)
+    ].copy()
+
+    baseline_column = f"{metric}_baseline_7d"
+    trend = analyzed_data[
+        analyzed_data["date"].dt.date.between(selected_start, selected_end)
+    ][["date", metric, baseline_column]].rename(columns={
+        metric: METRIC_LABELS[metric],
+        baseline_column: "Prior 7-day baseline",
+    })
+    chart = px.line(
+        trend,
+        x="date",
+        y=[METRIC_LABELS[metric], "Prior 7-day baseline"],
+        markers=True,
+        labels={"date": "Date", "value": METRIC_LABELS[metric]},
+    )
+    for severity, points in metric_anomalies.groupby("severity"):
+        chart.add_scatter(
+            x=points["date"],
+            y=points["current_value"],
+            mode="markers",
+            name=severity,
+            marker={
+                "color": SEVERITY_COLORS[severity],
+                "size": 11,
+                "symbol": "x",
+            },
+            customdata=points[["percentage_deviation", "votes"]],
+            hovertemplate=(
+                "%{x|%Y-%m-%d}<br>Observed: %{y:,.2f}<br>"
+                "Deviation: %{customdata[0]:.1f}%<br>"
+                "Detector votes: %{customdata[1]}/3<extra>%{fullData.name}</extra>"
+            ),
+        )
+    chart.update_layout(
+        height=390,
+        legend_title_text="",
+        xaxis_title="Date",
+        yaxis_title=METRIC_LABELS[metric],
+    )
+    st.plotly_chart(
+        chart,
+        width="stretch",
+        key=f"anomaly_trend_{metric}",
     )
 
-
-# ==================================================
-# ACTIVE INCIDENT SUMMARY
-# ==================================================
-
-alerts = get_alerts_from_database()
-
-active_alerts = alerts[
-    alerts["status"].isin(["Open", "Acknowledged"])
-]
-
-
-open_count = (
-    active_alerts["status"] == "Open"
-).sum()
-
-
-acknowledged_count = (
-    active_alerts["status"] == "Acknowledged"
-).sum()
-
-
-col1, col2, col3 = st.columns(3)
-
-
-col1.metric(
-    "Active Incidents",
-    len(active_alerts)
-)
-
-
-col2.metric(
-    "Open",
-    int(open_count)
-)
-
-
-col3.metric(
-    "Acknowledged",
-    int(acknowledged_count)
-)
-
-
-st.divider()
-
-
-# ==================================================
-# BUSINESS TRENDS
-# ==================================================
-
-st.subheader("Business Trends")
-
-
-if not filtered_df.empty:
-
-    if "revenue" in selected_metrics:
-
-        revenue_chart = px.line(
-            filtered_df,
-            x="date",
-            y="revenue",
-            title="Revenue Trend",
-            markers=True
-        )
-
-        st.plotly_chart(
-            revenue_chart,
-            use_container_width=True
+    if metric_anomalies.empty:
+        st.info("No anomalies match the selected metric and severity.")
+    else:
+        st.subheader("Detected anomaly details")
+        st.dataframe(
+            metric_anomalies[ANOMALY_COLUMNS].sort_values(
+                "date",
+                ascending=False,
+            ),
+            width="stretch",
+            hide_index=True,
         )
 
 
-    if "traffic" in selected_metrics:
+def render_business_insights():
+    st.title("Business Insights")
+    if not analysis_available:
+        render_analysis_unavailable()
+        return
+    if selected_data.empty or selected_report.empty:
+        st.info("No business insights are available for this date range.")
+        return
 
-        traffic_chart = px.line(
-            filtered_df,
-            x="date",
-            y="traffic",
-            title="Website Traffic",
-            markers=True
-        )
-
-        st.plotly_chart(
-            traffic_chart,
-            use_container_width=True
-        )
-
-
-    if "orders" in selected_metrics:
-
-        orders_chart = px.line(
-            filtered_df,
-            x="date",
-            y="orders",
-            title="Orders Trend",
-            markers=True
-        )
-
-        st.plotly_chart(
-            orders_chart,
-            use_container_width=True
-        )
-
-
-    if "conversion_rate" in selected_metrics:
-
-        conversion_chart = px.line(
-            filtered_df,
-            x="date",
-            y="conversion_rate",
-            title="Conversion Rate",
-            markers=True
-        )
-
-        st.plotly_chart(
-            conversion_chart,
-            use_container_width=True
-        )
-
-
-    if "marketing_spend" in selected_metrics:
-
-        marketing_chart = px.line(
-            filtered_df,
-            x="date",
-            y="marketing_spend",
-            title="Marketing Spend",
-            markers=True
-        )
-
-        st.plotly_chart(
-            marketing_chart,
-            use_container_width=True
-        )
-
-
-    if "refunds" in selected_metrics:
-
-        refunds_chart = px.line(
-            filtered_df,
-            x="date",
-            y="refunds",
-            title="Refund Trends",
-            markers=True
-        )
-
-        st.plotly_chart(
-            refunds_chart,
-            use_container_width=True
-        )
-
-
-else:
-
-    st.info("No business data available for this date range.")
-
-
-# ==================================================
-# ANOMALY MONITORING
-# ==================================================
-
-st.divider()
-
-st.subheader("Anomaly Intelligence")
-
-
-if filtered_report.empty:
-
-    st.success(
-        "No anomalies matching the selected filters."
-    )
-
-else:
-
-    display_columns = [
-        "date",
-        "metric",
-        "current_value",
-        "baseline",
-        "percentage_deviation",
-        "zscore",
-        "modified_zscore",
-        "votes",
-        "severity"
+    latest_date = selected_report["date"].max()
+    latest_report = selected_report[
+        selected_report["date"] == latest_date
+    ].copy()
+    findings = analyze_business_patterns(latest_report)
+    latest_anomalies = latest_report[
+        latest_report["severity"] != "Normal"
     ]
 
-    anomaly_table = filtered_report[
-        display_columns
-    ].copy()
-
-    anomaly_table = anomaly_table.sort_values(
-        "date",
-        ascending=False
+    st.subheader("Rule-based findings")
+    st.caption(
+        "These observations come from statistical detector results. "
+        "Potential explanations are hypotheses, not confirmed causes."
     )
-
-    st.dataframe(
-        anomaly_table,
-        use_container_width=True,
-        hide_index=True
-    )
-
-# ==================================================
-# BUSINESS REASONING
-# ==================================================
-
-st.divider()
-
-st.subheader("🧠 Business Reasoning")
-
-
-if not hybrid_report.empty:
-
-    reasoning_date = hybrid_report["date"].max()
-
-    reasoning_report = hybrid_report[
-        hybrid_report["date"] == reasoning_date
-    ].copy()
-
-
-    findings = analyze_business_patterns(
-        reasoning_report
-    )
-
-
     for finding in findings:
-
-        if finding["severity"] == "High":
-
-            st.warning(
-                f"⚠️ {finding['pattern']}"
-            )
-
-        elif finding["severity"] == "Moderate":
-
-            st.info(
-                f"ℹ️ {finding['pattern']}"
-            )
-
-        else:
-
-            st.success(
-                finding["pattern"]
-            )
-
-
-        st.markdown(
-            f"**Observation:** {finding['observation']}"
-        )
-
-        st.markdown(
-            f"**Possible explanation:** "
-            f"{finding['hypothesis']}"
-        )
-
-        st.markdown(
-            f"**Recommended investigation:** "
-            f"{finding['recommendation']}"
-        )
-
-        st.divider()
-
-# ==================================================
-# DEVIATION VISUALIZATION
-# ==================================================
-
-if not filtered_report.empty:
-
-    st.subheader("Metric Deviation")
-
-    deviation_chart = px.bar(
-        filtered_report,
-        x="metric",
-        y="percentage_deviation",
-        color="severity",
-        title="Percentage Deviation from Baseline",
-        hover_data=[
-            "current_value",
-            "baseline",
-            "votes"
-        ]
-    )
-
-    st.plotly_chart(
-        deviation_chart,
-        use_container_width=True
-    )
-
-
-# ==================================================
-# INCIDENT MANAGEMENT
-# ==================================================
-
-st.divider()
-
-st.subheader("Incident Management")
-
-
-alerts = get_alerts_from_database()
-
-active_alerts = alerts[
-    alerts["status"].isin(["Open", "Acknowledged"])
-]
-
-
-if active_alerts.empty:
-
-    st.success("No active incidents.")
-
-else:
-
-    for _, alert in active_alerts.iterrows():
-
-        alert_id = alert["id"]
-
-        metric = alert["metric"]
-
-        severity = alert["severity"]
-
-        status = alert["status"]
-
         with st.container(border=True):
-
-            col1, col2, col3 = st.columns([2, 1, 1])
-
-            col1.markdown(
-                f"### {metric.replace('_', ' ').title()}"
+            st.markdown(
+                f"**{finding['pattern']}** · {finding['severity']}"
             )
-
-            col2.markdown(
-                f"**Severity:** {severity}"
+            st.markdown(f"**Observed evidence:** {finding['observation']}")
+            st.markdown(
+                f"**Potential explanation (unverified):** "
+                f"{finding['hypothesis']}"
             )
+            st.markdown(f"**Suggested action:** {finding['recommendation']}")
 
-            col3.markdown(
-                f"**Status:** {status}"
-            )
+    st.subheader("Related metric changes")
+    if latest_anomalies.empty:
+        st.info("No metrics were flagged on the latest date in this range.")
+    else:
+        st.dataframe(
+            latest_anomalies[
+                [
+                    "metric",
+                    "current_value",
+                    "baseline",
+                    "percentage_deviation",
+                    "severity",
+                    "votes",
+                ]
+            ],
+            width="stretch",
+            hide_index=True,
+        )
 
+    if latest_anomalies.empty:
+        return
 
-            st.caption(
-                f"First detected: {alert['first_detected']}"
-            )
-
-            st.caption(
-                f"Last detected: {alert['last_detected']}"
-            )
-
-
-            action_col1, action_col2 = st.columns(2)
-
-
-            if status == "Open":
-
-                if action_col1.button(
-                    "Acknowledge",
-                    key=f"ack_{alert_id}"
-                ):
-
-                    acknowledge_alert(metric)
-
-                    st.rerun()
-
-
-            if action_col2.button(
-                "Resolve",
-                key=f"resolve_{alert_id}"
-            ):
-
-                resolve_alert(metric)
-
-                st.rerun()
-
-# ==================================================
-# AI BUSINESS ANALYSIS
-# ==================================================
-
-st.divider()
-
-st.subheader("🤖 AI Business Analysis")
-
-if not hybrid_report.empty:
-
-    latest_date = hybrid_report["date"].max()
-
-    latest_report = hybrid_report[
-        hybrid_report["date"] == latest_date
-    ].copy()
-
-    metric_evidence = latest_report[
-        [
-            "metric",
-            "current_value",
-            "baseline",
-            "percentage_deviation",
-            "zscore",
-            "modified_zscore",
-            "votes",
-            "severity"
-        ]
-    ].to_dict(orient="records")
-
-    findings = analyze_business_patterns(
-        latest_report
+    st.subheader("AI-generated investigation")
+    st.caption(
+        "When you request an AI investigation, the selected anomaly evidence "
+        "is sent to configured providers. Provider output is explanatory, "
+        "not proof of causation."
     )
+    if st.button("Generate AI insight", type="primary"):
+        with st.spinner("Reviewing the selected anomaly evidence..."):
+            result = get_ai_business_insight(latest_anomalies, findings)
+        provider_note = (
+            f" · Provider: {result.provider}"
+            if result.provider
+            else ""
+        )
+        st.caption(
+            f"{result.source.replace('_', ' ').title()} · "
+            f"{result.status.replace('_', ' ').title()}{provider_note}"
+        )
+        if result.error_category:
+            st.caption(f"Provider issue: {result.error_category}")
+        st.markdown(result.content)
 
-    if st.button("Generate AI Analysis"):
 
-        with st.spinner("Available LLM providers are analyzing your data..."):
-            multi_provider_agent, _ = get_provider_runtime()
-            analysis_prompt = (
-                "Analyze the following business anomaly evidence. Use only "
-                "the provided evidence, distinguish facts from hypotheses, "
-                "do not claim causality, and provide concise investigations "
-                "and recommendations.\n\n"
-                f"METRIC DATA:\n{json.dumps(metric_evidence, default=str)}\n\n"
-                f"RULE-BASED FINDINGS:\n{json.dumps(findings, default=str)}"
+def render_alerts():
+    st.title("Alerts")
+    alerts = get_alerts_from_database()
+    if alerts is None:
+        st.error("Alert storage is unavailable. Check the database settings.")
+        return
+
+    active = alerts[alerts["status"].isin(["Open", "Acknowledged"])].copy()
+    st.subheader("Active alerts")
+    if active.empty:
+        st.success("There are no active alerts.")
+    else:
+        st.dataframe(
+            active[
+                [
+                    "metric",
+                    "severity",
+                    "status",
+                    "first_detected",
+                    "last_detected",
+                ]
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        labels = {
+            row["metric"]: (
+                f"{row['metric'].replace('_', ' ').title()} · "
+                f"{row['severity']} · {row['status']}"
             )
-
+            for _, row in active.iterrows()
+        }
+        selected_metric = st.selectbox(
+            "Select an alert to manage",
+            list(labels),
+            format_func=labels.get,
+        )
+        selected_alert = active[active["metric"] == selected_metric].iloc[0]
+        action_columns = st.columns(2)
+        if action_columns[0].button(
+            "Acknowledge",
+            disabled=selected_alert["status"] != "Open",
+            key="acknowledge_selected_alert",
+        ):
             try:
-                response = multi_provider_agent.router.execute_with_failover(
-                    messages=[{
-                        "role": "user",
-                        "content": analysis_prompt,
-                    }],
-                    tools=None,
-                )
-                if (
-                    isinstance(response, LLMResponse)
-                    and response.content
-                    and not response.tool_calls
-                ):
-                    result = AgentResult(
-                        content=response.content,
-                        source="llm_generated",
-                        status="complete",
-                        provider=response.provider or None,
-                    )
-                else:
-                    details = (
-                        response.get("details", [])
-                        if isinstance(response, Mapping)
-                        else []
-                    )
-                    category = None
-                    if isinstance(details, list):
-                        category = next(
-                            (
-                                item.get("category")
-                                for item in reversed(details)
-                                if isinstance(item, Mapping)
-                                and item.get("category")
-                            ),
-                            None,
-                        )
-                    terminal = (
-                        isinstance(response, Mapping)
-                        and bool(response.get("terminal"))
-                    )
-                    if response is not None and not isinstance(response, Mapping):
-                        category = "INVALID_RESPONSE"
-                    result = AgentResult(
-                        content=_format_deterministic_business_analysis(
-                            metric_evidence,
-                            findings,
-                        ),
-                        source="deterministic_fallback",
-                        status=(
-                            "provider_error"
-                            if terminal or category == "INVALID_RESPONSE"
-                            else "provider_unavailable"
-                        ),
-                        error_category=category,
-                    )
-            except Exception as error:
-                provider_error = classify_provider_error(error)
+                acknowledge_alert(selected_metric)
+            except (ConfigurationError, OSError, sqlite3.Error) as error:
                 logger.error(
-                    "Dashboard analysis failed | category=%s",
-                    provider_error.category.value,
-                )
-                result = AgentResult(
-                    content=_format_deterministic_business_analysis(
-                        metric_evidence,
-                        findings,
-                    ),
-                    source="deterministic_fallback",
-                    status="provider_error",
-                    error_category=provider_error.category.value,
-                )
-
-            st.markdown("### Business Investigation Report")
-            st.caption(
-                f"Report: {result.source.replace('_', ' ')} "
-                f"({result.status.replace('_', ' ')})"
-            )
-            if result.error_category:
-                st.caption(f"Provider error category: {result.error_category}")
-            st.markdown(result.content)
-# ==================================================
-# HISTORICAL ANOMALIES
-# ==================================================
-
-st.divider()
-
-st.subheader("Historical Anomaly Records")
-
-
-history = get_anomaly_history_from_database()
-
-
-if history.empty:
-
-    st.info("No anomaly history available.")
-
-else:
-
-    st.dataframe(
-        history,
-        use_container_width=True,
-        hide_index=True
-    )
-
-
-# ==================================================
-# FOOTER
-# ==================================================
-
-st.divider()
-
-st.caption(
-    "AI Business Anomaly Agent | Monitoring Dashboard"
-)
-
-if st.button(
-    "Clear Conversation",
-    width="stretch"
-):
-
-    st.session_state.agent_chat_history = []
-
-    st.rerun()
-
-
-# ==========================================
-# AI BUSINESS AGENT
-# ==========================================
-
-st.header("🤖 AI Business Investigation Agent")
-
-st.caption(
-    "Ask questions about anomalies, business metrics "
-    "and active incidents."
-)
-
-# Initialize conversation history
-if "agent_chat_history" not in st.session_state:
-    st.session_state.agent_chat_history = []
-
-# Display previous messages
-for message in st.session_state.agent_chat_history:
-
-    with st.chat_message(message["role"]):
-
-        st.markdown(message["content"])
-
-# User input
-user_question = st.chat_input(
-    "Ask the business anomaly agent..."
-)
-
-if user_question:
-
-    # Store user question
-    st.session_state.agent_chat_history.append({
-        "role": "user",
-        "content": user_question
-    })
-
-    # Display user question
-    with st.chat_message("user"):
-        st.markdown(user_question)
-
-    # Generate agent response
-    with st.chat_message("assistant"):
-
-        with st.spinner("Agent is investigating..."):
-
-            try:
-                multi_provider_agent, _ = get_provider_runtime()
-                result = multi_provider_agent.run_result(
-                    user_question,
-                    conversation=st.session_state.agent_chat_history[:-1],
-                )
-                answer = result.content
-                st.caption(
-                    f"Response: {result.source.replace('_', ' ')} "
-                    f"({result.status.replace('_', ' ')})"
-                )
-                if result.error_category:
-                    st.caption(f"Provider error category: {result.error_category}")
-
-                st.markdown(answer)
-
-            except Exception as error:
-
-                answer = (
-                    "The agent encountered an error "
-                    "while processing your question."
-                )
-
-                st.error(answer)
-                logger.error(
-                    "Dashboard agent request failed (%s).",
+                    "Alert acknowledgement failed (%s).",
                     type(error).__name__,
                 )
+                st.error("Could not update the alert status.")
+            else:
+                st.rerun()
+        if action_columns[1].button(
+            "Resolve",
+            key="resolve_selected_alert",
+        ):
+            try:
+                resolve_alert(selected_metric)
+            except (ConfigurationError, OSError, sqlite3.Error) as error:
+                logger.error(
+                    "Alert resolution failed (%s).",
+                    type(error).__name__,
+                )
+                st.error("Could not update the alert status.")
+            else:
+                st.rerun()
 
-        # Store assistant response
+    resolved = alerts[alerts["status"] == "Resolved"].copy()
+    with st.expander(f"Resolved alert history ({len(resolved)})"):
+        if resolved.empty:
+            st.info("No resolved alerts yet.")
+        else:
+            st.dataframe(
+                resolved[
+                    [
+                        "metric",
+                        "severity",
+                        "status",
+                        "first_detected",
+                        "last_detected",
+                    ]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+
+def render_ai_agent():
+    st.title("AI Agent")
+    st.caption(
+        "Ask about the selected dataset, detected anomalies, historical "
+        "records, or active alerts. Responses may use configured providers "
+        "or deterministic local fallback."
+    )
+    st.caption(
+        "A short statistical summary of the selected date range is included "
+        "with each request. Provider use is optional."
+    )
+
+    try:
+        agent, analytics = get_provider_runtime()
+    except ConfigurationError as error:
+        logger.error("Invalid provider configuration: %s", error)
+        st.error(f"Provider configuration is invalid: {error}")
+        return
+
+    if "agent_chat_history" not in st.session_state:
+        st.session_state.agent_chat_history = []
+    try:
+        trim_agent_history()
+    except ConfigurationError as error:
+        logger.error("Invalid chat history configuration: %s", error)
+        st.error(f"Agent configuration is invalid: {error}")
+        return
+
+    for message in st.session_state.agent_chat_history:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    question = st.chat_input("Ask the business anomaly agent...")
+    if question:
+        history = list(st.session_state.agent_chat_history)
+        st.session_state.agent_chat_history.append({
+            "role": "user",
+            "content": question,
+        })
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            with st.spinner("Investigating..."):
+                try:
+                    system_context = None
+                    if analysis_available:
+                        latest_date = selected_report["date"].max()
+                        findings = analyze_business_patterns(
+                            selected_report[
+                                selected_report["date"] == latest_date
+                            ]
+                        )
+                        system_context = current_dataset_context(
+                            selected_data,
+                            selected_report,
+                            findings,
+                            selected_start,
+                            selected_end,
+                        )
+                    result = agent.run_result(
+                        question,
+                        conversation=history,
+                        system_context=system_context,
+                    )
+                    answer = result.content
+                    provider_note = (
+                        f" · Provider: {result.provider}"
+                        if result.provider
+                        else ""
+                    )
+                    st.caption(
+                        f"{result.source.replace('_', ' ').title()} · "
+                        f"{result.status.replace('_', ' ').title()}"
+                        f"{provider_note}"
+                    )
+                    if result.error_category:
+                        st.caption(f"Provider issue: {result.error_category}")
+                    st.markdown(answer)
+                except (ConfigurationError, ValueError) as error:
+                    answer = "The request could not be processed."
+                    logger.warning(
+                        "Dashboard agent input/configuration rejected (%s).",
+                        type(error).__name__,
+                    )
+                    st.error(str(error))
+                except Exception as error:
+                    answer = "The agent encountered an error. Please try again."
+                    logger.error(
+                        "Dashboard agent request failed (%s).",
+                        type(error).__name__,
+                    )
+                    st.error(answer)
+
         st.session_state.agent_chat_history.append({
             "role": "assistant",
-            "content": answer
+            "content": answer,
         })
+        trim_agent_history()
 
-
-# ==================================================
-# PROVIDER ANALYTICS
-# ==================================================
-
-st.divider()
-st.header("Provider Analytics")
-st.caption(
-    "Provider metrics reflect requests made through the multi-provider agent. "
-    "Rendering this section does not call provider APIs."
-)
-
-_, provider_analytics = get_provider_runtime()
-provider_metrics = provider_analytics.get_provider_metrics()
-summary = provider_analytics.get_summary()
-
-kpi_columns = st.columns(7)
-classified_error_count = sum(summary["error_counts"].values())
-kpis = [
-    ("Providers registered", summary["providers_registered"]),
-    ("Healthy providers", summary["healthy_providers"]),
-    ("Request attempts", summary["request_attempts"]),
-    ("Successful requests", summary["successful_requests"]),
-    ("Failures", summary["failed_requests"]),
-    ("Failover events", summary["failover_events"]),
-    ("Classified errors", classified_error_count),
-]
-for column, (label, value) in zip(kpi_columns, kpis):
-    column.metric(label, value)
-
-st.subheader("Provider status")
-if not provider_metrics:
-    st.info("No providers are registered.")
-else:
-    for row_start in range(0, len(provider_metrics), 2):
-        columns = st.columns(2)
-        for column, provider in zip(
-            columns,
-            provider_metrics[row_start:row_start + 2],
-        ):
-            with column.container(border=True):
-                st.markdown(f"#### {provider['provider'].title()}")
-                health = provider["health"]
-                if health == "Healthy":
-                    st.success(health)
-                elif health == "Degraded":
-                    st.warning(health)
-                elif health in {"Suppressed", "Needs attention"}:
-                    st.error(health)
-                elif health in {"Unavailable", "Cooling down"}:
-                    st.error(health)
-                else:
-                    st.info(health)
-
-                status_columns = st.columns(2)
-                status_columns[0].metric(
-                    "Average latency",
-                    _format_seconds(provider["average_latency"]),
-                )
-                status_columns[1].metric(
-                    "Failures",
-                    provider["failure_count"],
-                )
-                status_columns[0].metric(
-                    "Success rate",
-                    (
-                        f"{provider['success_rate']:.1%}"
-                        if provider["success_rate"] is not None
-                        else "—"
-                    ),
-                )
-                status_columns[1].metric(
-                    "Cooldown",
-                    (
-                        f"Until {_format_timestamp(provider['cooldown_until'])}"
-                        if provider["cooldown_active"]
-                        else "Inactive"
-                    ),
-                )
-                st.caption(
-                    "Last successful request: "
-                    f"{_format_timestamp(provider['last_success'])}"
-                )
-                st.caption(
-                    "Recovery: "
-                    f"{provider['recovery_status']}"
-                )
-                if provider["last_error_category"]:
-                    st.caption(
-                        f"Last error: {provider['last_error_category']}"
-                    )
-                if provider["needs_attention"]:
-                    st.error(
-                        f"Needs attention: {provider['suppression_reason']}."
-                    )
-                elif provider["suppressed"]:
-                    expiration = (
-                        "permanent"
-                        if provider["suppression_permanent"]
-                        else _format_timestamp(provider["suppressed_until"])
-                    )
-                    st.warning(
-                        f"Suppressed for {provider['suppression_reason']} "
-                        f"until {expiration}."
-                    )
-                if provider["error_counts"]:
-                    st.caption(
-                        "Classified failures: "
-                        + ", ".join(
-                            f"{category} {count}"
-                            for category, count
-                            in sorted(provider["error_counts"].items())
-                        )
-                    )
-
-st.subheader("Provider performance")
-latency_rows = [
-    {
-        "provider": provider["provider"],
-        "average_latency_seconds": provider["average_latency"],
-    }
-    for provider in provider_metrics
-    if provider["average_latency"] is not None
-]
-if latency_rows:
-    latency_frame = pd.DataFrame(latency_rows).set_index("provider")
-    st.markdown("**Average latency by provider**")
-    st.bar_chart(latency_frame)
-else:
-    st.info("No successful provider latency measurements are available yet.")
-
-request_rows = [
-    {
-        "provider": provider["provider"],
-        "Successful": provider["successful_requests"],
-        "Failed": provider["failed_requests"],
-    }
-    for provider in provider_metrics
-    if provider["request_attempts"]
-]
-if request_rows:
-    st.markdown("**Successful versus failed requests**")
-    st.bar_chart(
-        pd.DataFrame(request_rows).set_index("provider")
-    )
-else:
-    st.info("No provider requests have been recorded yet.")
-
-
-comparison_rows = [
-    {
-        "provider": provider["provider"],
-        "average_latency_seconds": provider["average_latency"],
-        "success_rate": provider["success_rate"],
-        "request_attempts": provider["request_attempts"],
-    }
-    for provider in provider_metrics
-    if (
-        provider["average_latency"] is not None
-        and provider["success_rate"] is not None
-    )
-]
-if comparison_rows:
-    st.markdown("**Performance comparison**")
-    comparison_chart = px.scatter(
-        pd.DataFrame(comparison_rows),
-        x="average_latency_seconds",
-        y="success_rate",
-        size="request_attempts",
-        color="provider",
-        hover_name="provider",
-        labels={
-            "average_latency_seconds": "Average latency (seconds)",
-            "success_rate": "Success rate",
-            "request_attempts": "Request attempts",
-        },
-    )
-    st.plotly_chart(comparison_chart, width="stretch")
-else:
-    st.info("A performance comparison will appear after provider requests.")
-
-latency_history = provider_analytics.get_latency_history()
-if latency_history:
-    st.markdown("**Recent latency history**")
-    latency_history_frame = pd.DataFrame(latency_history)
-    latency_history_frame["timestamp"] = pd.to_datetime(
-        latency_history_frame["timestamp"],
-        unit="s",
-    )
-    latency_history_chart = px.line(
-        latency_history_frame,
-        x="timestamp",
-        y="latency_seconds",
-        color="provider",
-        markers=True,
-        labels={
-            "timestamp": "Request time",
-            "latency_seconds": "Latency (seconds)",
-        },
-    )
-    st.plotly_chart(latency_history_chart, width="stretch")
-else:
-    st.info("No recent latency history is available.")
-
-st.subheader("Routing visibility")
-routing_info = provider_analytics.get_routing_info()
-st.write(
-    "**Eligible providers:**",
-    ", ".join(routing_info["eligible_providers"]) or "None",
-)
-st.write(
-    "**Preferred provider:**",
-    routing_info["preferred_provider"] or "None",
-)
-if routing_info["ranking"]:
-    st.write(
-        "**Provider ranking:**",
-        " → ".join(
-            (
-                f"{item['rank']}. {item['provider']} "
-                f"({_format_seconds(item['average_latency'])})"
+    with st.expander("Provider availability"):
+        provider_rows = analytics.get_provider_metrics()
+        if not provider_rows:
+            st.info("No providers are registered.")
+        else:
+            provider_table = pd.DataFrame(provider_rows)
+            provider_models = {
+                name: getattr(provider, "model_name", "unknown")
+                for name, provider in agent.router.providers.items()
+            }
+            provider_table.insert(
+                1,
+                "model",
+                [
+                    provider_models.get(name, "Not configured")
+                    for name in provider_table["provider"]
+                ],
             )
-            for item in routing_info["ranking"]
-        ),
+            st.dataframe(
+                provider_table[
+                    [
+                        "provider",
+                        "model",
+                        "health",
+                        "eligible",
+                        "request_attempts",
+                        "last_error_category",
+                    ]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+
+def render_history():
+    st.title("Anomaly History")
+    history = get_anomaly_history_from_database()
+    if history is None:
+        st.error("Anomaly history is unavailable. Check the database settings.")
+        return
+    if history.empty:
+        st.info("No historical anomaly records have been saved yet.")
+        return
+
+    history["date"] = pd.to_datetime(history["date"], errors="coerce")
+    history = filter_by_date(history, selected_start, selected_end)
+    metric_values = sorted(history["metric"].dropna().unique().tolist())
+    filters = st.columns(2)
+    selected_metric = filters[0].selectbox(
+        "Metric",
+        ["All metrics", *metric_values],
     )
-else:
-    st.write("**Provider ranking:** No providers are currently eligible.")
-st.caption(
-    "The preferred provider is the router's fastest eligible provider based "
-    "on monitored average latency. Providers without measurements follow "
-    "the router's registration order."
+    severity_values = sorted(history["severity"].dropna().unique().tolist())
+    selected_severity = filters[1].selectbox(
+        "Severity",
+        ["All severities", *severity_values],
+    )
+    if selected_metric != "All metrics":
+        history = history[history["metric"] == selected_metric]
+    if selected_severity != "All severities":
+        history = history[history["severity"] == selected_severity]
+
+    if history.empty:
+        st.info("No records match the selected history filters.")
+    else:
+        st.dataframe(
+            history[ANOMALY_COLUMNS + ["created_at"]],
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_sidebar():
+    with st.sidebar:
+        st.header("Business monitoring")
+        page = st.radio(
+            "Dashboard section",
+            [
+                "Overview",
+                "Data",
+                "Anomaly Analysis",
+                "Business Insights",
+                "Alerts",
+                "AI Agent",
+                "History",
+            ],
+            key="dashboard_section",
+        )
+        if database_error:
+            st.warning(
+                "Local alert/history storage is unavailable. "
+                "Other dashboard pages remain usable."
+            )
+
+        if not analysis_available:
+            st.caption("Fix the dataset on the Data page to enable analysis.")
+            return page
+
+        minimum_date = dataset["date"].min().date()
+        maximum_date = dataset["date"].max().date()
+        selected_dates = st.date_input(
+            "Date range",
+            value=(minimum_date, maximum_date),
+            min_value=minimum_date,
+            max_value=maximum_date,
+            key="dashboard_date_range",
+        )
+        if isinstance(selected_dates, (tuple, list)):
+            start = selected_dates[0] if selected_dates else minimum_date
+            end = (
+                selected_dates[1]
+                if len(selected_dates) > 1 and selected_dates[1]
+                else maximum_date
+            )
+        else:
+            start = end = selected_dates
+        st.session_state.dashboard_start_date = start or minimum_date
+        st.session_state.dashboard_end_date = end or maximum_date
+        return page
+
+
+st.set_page_config(
+    page_title="AI Business Anomaly Agent",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-st.subheader("Recent failover events")
-failover_history = provider_analytics.get_failover_history()
-if failover_history:
-    failover_frame = pd.DataFrame(failover_history)
-    failover_frame["timestamp"] = pd.to_datetime(
-        failover_frame["timestamp"],
-        unit="s",
-    )
-    st.dataframe(
-        failover_frame,
-        width="stretch",
-        hide_index=True,
+database_error = None
+try:
+    initialize_database()
+except (ConfigurationError, OSError, sqlite3.Error) as error:
+    database_error = type(error).__name__
+    logger.error("Database initialization failed (%s).", database_error)
+
+dataset = None
+dataset_error = None
+data_issues = []
+analysis_error = None
+analyzed_data = pd.DataFrame()
+hybrid_report = pd.DataFrame()
+
+try:
+    dataset = load_business_data()
+except DataLoadError as error:
+    dataset_error = str(error)
+    logger.error("Dataset load failed (%s).", type(error).__name__)
+
+if dataset is not None:
+    data_issues = validate_data(dataset)
+    if data_issues:
+        analysis_error = "Dataset validation failed."
+    else:
+        try:
+            dataset, analyzed_data, hybrid_report = analyze_dataset(dataset)
+        except Exception as error:
+            analysis_error = type(error).__name__
+            logger.error("Dashboard analysis failed (%s).", analysis_error)
+
+analysis_available = (
+    dataset is not None
+    and not data_issues
+    and analysis_error is None
+)
+
+selected_page = render_sidebar()
+
+selected_start = st.session_state.get("dashboard_start_date")
+selected_end = st.session_state.get("dashboard_end_date")
+if analysis_available and (selected_start is None or selected_end is None):
+    selected_start = dataset["date"].min().date()
+    selected_end = dataset["date"].max().date()
+if selected_start is None:
+    selected_start = date.today()
+if selected_end is None:
+    selected_end = selected_start
+
+if analysis_available:
+    selected_data = filter_by_date(dataset, selected_start, selected_end)
+    selected_report = filter_by_date(
+        hybrid_report,
+        selected_start,
+        selected_end,
     )
 else:
-    st.info("No provider failover events have been recorded.")
+    selected_data = pd.DataFrame()
+    selected_report = pd.DataFrame()
+
+page_renderers = {
+    "Overview": render_overview,
+    "Data": render_data,
+    "Anomaly Analysis": render_anomaly_analysis,
+    "Business Insights": render_business_insights,
+    "Alerts": render_alerts,
+    "AI Agent": render_ai_agent,
+    "History": render_history,
+}
+page_renderers[selected_page]()

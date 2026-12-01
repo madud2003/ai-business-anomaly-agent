@@ -27,9 +27,9 @@ class DummyProvider:
 class ProviderAnalyticsTests(unittest.TestCase):
     def test_empty_monitoring_state_and_unknown_health(self):
         monitor = ProviderMonitor()
-        monitor.register("gemini")
+        monitor.register("backup")
         router = ProviderRouter(
-            {"gemini": DummyProvider("gemini")},
+            {"backup": DummyProvider("backup")},
             monitor,
         )
         analytics = ProviderAnalytics(monitor, router)
@@ -53,43 +53,43 @@ class ProviderAnalyticsTests(unittest.TestCase):
         )
         self.assertEqual(
             analytics.get_routing_info()["preferred_provider"],
-            "gemini",
+            "backup",
         )
 
     def test_success_failure_latency_and_ranking_metrics(self):
         monitor = ProviderMonitor()
-        monitor.register("gemini")
+        monitor.register("backup")
         monitor.register("nvidia")
         router = ProviderRouter(
             {
-                "gemini": DummyProvider("gemini"),
+                "backup": DummyProvider("backup"),
                 "nvidia": DummyProvider("nvidia"),
             },
             monitor,
         )
         analytics = ProviderAnalytics(monitor, router)
 
-        monitor.record_success("gemini", 0.2)
-        monitor.record_success("gemini", 0.4)
+        monitor.record_success("backup", 0.2)
+        monitor.record_success("backup", 0.4)
         monitor.record_success("nvidia", 0.8)
-        monitor.record_failure("gemini")
+        monitor.record_failure("backup")
 
         metrics = {
             item["provider"]: item
             for item in analytics.get_provider_metrics()
         }
-        gemini = metrics["gemini"]
+        backup = metrics["backup"]
 
-        self.assertAlmostEqual(gemini["average_latency"], 0.3)
-        self.assertEqual(gemini["request_attempts"], 3)
-        self.assertEqual(gemini["successful_requests"], 2)
-        self.assertEqual(gemini["failed_requests"], 1)
-        self.assertAlmostEqual(gemini["success_rate"], 2 / 3)
-        self.assertEqual(gemini["health"], "Degraded")
+        self.assertAlmostEqual(backup["average_latency"], 0.3)
+        self.assertEqual(backup["request_attempts"], 3)
+        self.assertEqual(backup["successful_requests"], 2)
+        self.assertEqual(backup["failed_requests"], 1)
+        self.assertAlmostEqual(backup["success_rate"], 2 / 3)
+        self.assertEqual(backup["health"], "Degraded")
         self.assertEqual(len(analytics.get_latency_history()), 3)
         self.assertEqual(
             analytics.get_routing_info()["preferred_provider"],
-            "gemini",
+            "backup",
         )
 
     def test_cooldown_unavailable_and_reset(self):
@@ -127,14 +127,14 @@ class ProviderAnalyticsTests(unittest.TestCase):
 
     def test_error_categories_and_suppression_are_exposed(self):
         monitor = ProviderMonitor()
-        monitor.register("gemini")
+        monitor.register("backup")
         router = ProviderRouter(
-            {"gemini": DummyProvider("gemini")},
+            {"backup": DummyProvider("backup")},
             monitor,
         )
-        error = ProviderError(ErrorCategory.AUTHENTICATION, "gemini")
-        monitor.record_failure("gemini", error.category)
-        monitor.apply_error_policy("gemini", error)
+        error = ProviderError(ErrorCategory.AUTHENTICATION, "backup")
+        monitor.record_failure("backup", error.category)
+        monitor.apply_error_policy("backup", error)
         analytics = ProviderAnalytics(monitor, router)
 
         provider = analytics.get_provider_metrics()[0]

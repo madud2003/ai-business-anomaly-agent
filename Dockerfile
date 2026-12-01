@@ -23,6 +23,6 @@ USER app
 EXPOSE 8501
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).read()"
+    CMD python -c "import urllib.request; from src.database import database_is_healthy; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).read(); raise SystemExit(0 if database_is_healthy() else 1)"
 
 CMD ["streamlit", "run", "dashboard.py", "--server.address=0.0.0.0", "--server.port=8501"]

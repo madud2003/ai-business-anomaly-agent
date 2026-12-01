@@ -1,63 +1,52 @@
-
-import sqlite3
 from datetime import datetime
 
-from src.database import DB_PATH
+from src.agent_logger import logger
+from src.database import DB_PATH, database_connection
 
 
 def manage_alerts(flagged):
-
-    connection = sqlite3.connect(DB_PATH)
-
-    cursor = connection.cursor()
-
     new_alerts = []
+    current_time = datetime.now().isoformat(timespec="seconds")
 
-    current_time = datetime.now().isoformat(
-        timespec="seconds"
-    )
+    with database_connection(DB_PATH) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = connection.cursor()
 
-    for _, row in flagged.iterrows():
+        for _, row in flagged.iterrows():
+            metric = row["metric"]
+            severity = row["severity"]
+            cursor.execute(
+                """
+                SELECT id, status
+                FROM alerts
+                WHERE metric = ?
+                """,
+                (metric,),
+            )
+            existing = cursor.fetchone()
 
-        metric = row["metric"]
-        severity = row["severity"]
-
-        cursor.execute("""
-            SELECT id, status, notification_sent
-            FROM alerts
-            WHERE metric = ?
-        """, (metric,))
-
-        existing = cursor.fetchone()
-
-        if existing is None:
-
-            cursor.execute("""
-                INSERT INTO alerts (
-                    metric,
-                    first_detected,
-                    last_detected,
-                    severity,
-                    status,
-                    notification_sent
+            if existing is None:
+                cursor.execute(
+                    """
+                    INSERT INTO alerts (
+                        metric,
+                        first_detected,
+                        last_detected,
+                        severity,
+                        status,
+                        notification_sent
+                    )
+                    VALUES (?, ?, ?, ?, 'Open', 0)
+                    """,
+                    (metric, current_time, current_time, severity),
                 )
-                VALUES (?, ?, ?, ?, 'Open', 0)
-            """, (
-                metric,
-                current_time,
-                current_time,
-                severity
-            ))
+                new_alerts.append(row)
+                continue
 
-            new_alerts.append(row)
-
-        else:
-
-            alert_id, status, notification_sent = existing
-
+            alert_id, status = existing
             if status == "Resolved":
-
-                cursor.execute("""
+                cursor.execute(
+                    """
                     UPDATE alerts
                     SET first_detected = ?,
                         last_detected = ?,
@@ -65,138 +54,107 @@ def manage_alerts(flagged):
                         status = 'Open',
                         notification_sent = 0
                     WHERE id = ?
-                """, (
-                    current_time,
-                    current_time,
-                    severity,
-                    alert_id
-                ))
-
+                    """,
+                    (current_time, current_time, severity, alert_id),
+                )
                 new_alerts.append(row)
-
             else:
-
-                cursor.execute("""
+                cursor.execute(
+                    """
                     UPDATE alerts
                     SET last_detected = ?,
                         severity = ?
                     WHERE id = ?
-                """, (
-                    current_time,
-                    severity,
-                    alert_id
-                ))
+                    """,
+                    (current_time, severity, alert_id),
+                )
 
-    connection.commit()
-
-    connection.close()
+        connection.commit()
 
     return new_alerts
 
+
 def get_alerts():
+    with database_connection(DB_PATH) as connection:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT *
+            FROM alerts
+            ORDER BY last_detected DESC
+        """)
+        return cursor.fetchall()
 
-    connection = sqlite3.connect(DB_PATH)
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        SELECT *
-        FROM alerts
-        ORDER BY last_detected DESC
-    """)
-
-    alerts = cursor.fetchall()
-
-    connection.close()
-
-    return alerts
 
 def acknowledge_alert(metric):
-
-    connection = sqlite3.connect(DB_PATH)
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        UPDATE alerts
-        SET status = 'Acknowledged'
-        WHERE metric = ?
-        AND status = 'Open'
-    """, (metric,))
-
-    connection.commit()
-
-    updated = cursor.rowcount
-
-    connection.close()
+    with database_connection(DB_PATH) as connection:
+        cursor = connection.cursor()
+        cursor.execute(
+            """
+            UPDATE alerts
+            SET status = 'Acknowledged'
+            WHERE metric = ?
+              AND status = 'Open'
+            """,
+            (metric,),
+        )
+        connection.commit()
+        updated = cursor.rowcount
 
     if updated:
-        print(f"{metric} alert acknowledged.")
+        logger.info("Alert acknowledged | metric=%s", metric)
     else:
-        print(f"No open alert found for {metric}.")
+        logger.info("No open alert found | metric=%s", metric)
+
 
 def resolve_alert(metric):
-
-    connection = sqlite3.connect(DB_PATH)
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        UPDATE alerts
-        SET status = 'Resolved'
-        WHERE metric = ?
-        AND status != 'Resolved'
-    """, (metric,))
-
-    connection.commit()
-
-    updated = cursor.rowcount
-
-    connection.close()
+    with database_connection(DB_PATH) as connection:
+        cursor = connection.cursor()
+        cursor.execute(
+            """
+            UPDATE alerts
+            SET status = 'Resolved'
+            WHERE metric = ?
+              AND status != 'Resolved'
+            """,
+            (metric,),
+        )
+        connection.commit()
+        updated = cursor.rowcount
 
     if updated:
-        print(f"{metric} alert resolved.")
+        logger.info("Alert resolved | metric=%s", metric)
     else:
-        print(f"No active alert found for {metric}.")
+        logger.info("No active alert found | metric=%s", metric)
+
 
 def auto_resolve_alerts(current_flagged_metrics):
-
-    connection = sqlite3.connect(DB_PATH)
-
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        SELECT metric
-        FROM alerts
-        WHERE status IN ('Open', 'Acknowledged')
-    """)
-
-    active_alerts = cursor.fetchall()
-
     current_metrics = set(current_flagged_metrics)
-
     resolved_metrics = []
 
-    for row in active_alerts:
+    with database_connection(DB_PATH) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT metric
+            FROM alerts
+            WHERE status IN ('Open', 'Acknowledged')
+        """)
 
-        metric = row[0]
+        for (metric,) in cursor.fetchall():
+            if metric not in current_metrics:
+                cursor.execute(
+                    """
+                    UPDATE alerts
+                    SET status = 'Resolved'
+                    WHERE metric = ?
+                    """,
+                    (metric,),
+                )
+                resolved_metrics.append(metric)
 
-        if metric not in current_metrics:
-
-            cursor.execute("""
-                UPDATE alerts
-                SET status = 'Resolved'
-                WHERE metric = ?
-            """, (metric,))
-
-            resolved_metrics.append(metric)
-
-    connection.commit()
-
-    connection.close()
+        connection.commit()
 
     for metric in resolved_metrics:
-
-        print(f"Automatically resolved: {metric}")
+        logger.info("Alert automatically resolved | metric=%s", metric)
 
     return resolved_metrics
