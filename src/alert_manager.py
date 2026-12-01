@@ -74,6 +74,41 @@ def manage_alerts(flagged):
     return new_alerts
 
 
+def get_pending_email_alerts(flagged):
+    pending = []
+    with database_connection(DB_PATH) as connection:
+        for _, row in flagged.iterrows():
+            result = connection.execute(
+                """
+                SELECT id
+                FROM alerts
+                WHERE metric = ?
+                  AND status IN ('Open', 'Acknowledged')
+                  AND notification_sent = 0
+                """,
+                (row["metric"],),
+            ).fetchone()
+            if result is None:
+                continue
+            alert = row.to_dict()
+            alert["alert_id"] = result[0]
+            pending.append(alert)
+    return pending
+
+
+def mark_email_alert_sent(alert_id):
+    with database_connection(DB_PATH) as connection:
+        connection.execute(
+            """
+            UPDATE alerts
+            SET notification_sent = 1
+            WHERE id = ?
+            """,
+            (alert_id,),
+        )
+        connection.commit()
+
+
 def get_alerts():
     with database_connection(DB_PATH) as connection:
         cursor = connection.cursor()

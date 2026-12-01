@@ -7,14 +7,35 @@ services:
       - .env
     environment:
       ANOMALY_DB_PATH: /var/lib/ai-business-anomaly-agent/anomaly_history.db
+      BUSINESS_DATA_PATH: /app/data/business_metrics.xlsx
       STREAMLIT_SERVER_HEADLESS: "true"
       STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
     ports:
       - "${STREAMLIT_PORT:-8501}:8501"
     volumes:
-      - ./data:/app/data:ro
+      - "${BUSINESS_DATA_HOST_PATH:-./data/business_metrics.xlsx}:/app/data/business_metrics.xlsx:ro"
       - anomaly-data:/var/lib/ai-business-anomaly-agent
       - agent-reports:/app/reports
+    init: true
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      ANOMALY_DB_PATH: /var/lib/ai-business-anomaly-agent/anomaly_history.db
+      BUSINESS_DATA_PATH: /app/data/business_metrics.xlsx
+      BUSINESS_TIMEZONE: "${BUSINESS_TIMEZONE:-Asia/Kolkata}"
+      PIPELINE_RUN_TIME: "${PIPELINE_RUN_TIME:-08:00}"
+      AGENT_LOG_DIR: /app/reports/scheduler
+    volumes:
+      - "${BUSINESS_DATA_HOST_PATH:-./data/business_metrics.xlsx}:/app/data/business_metrics.xlsx:ro"
+      - anomaly-data:/var/lib/ai-business-anomaly-agent
+      - agent-reports:/app/reports
+    command: ["python", "-m", "src.scheduler"]
     init: true
     restart: unless-stopped
 

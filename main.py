@@ -1,29 +1,46 @@
 import sqlite3
 
+from src.business_reasoning import (
+    analyze_business_patterns,
+    format_business_summary,
+)
 from src.config import ConfigurationError
 from src.data_loader import DataLoadError, load_data
 from src.data_validator import validate_data
 from src.metric_analyzer import analyze_metrics
 from src.hybrid_detector import detect_hybrid_anomalies
+from src.alert_manager import (
+    auto_resolve_alerts,
+    get_alerts,
+    get_pending_email_alerts,
+    manage_alerts,
+    mark_email_alert_sent,
+)
 from src.database import (
+    get_anomaly_history,
     initialize_database,
     save_anomalies,
-    get_anomaly_history
 )
-from src.alert_manager import (
-    manage_alerts,
-    get_alerts,
-    acknowledge_alert,
-    resolve_alert,
-    auto_resolve_alerts
+from src.email_notifier import (
+    EmailConfigurationError,
+    EmailDeliveryError,
+    email_is_configured,
+    send_anomaly_email,
+    validate_email_configuration,
 )
-from src.email_notifier import send_anomaly_email
 from src.agent_logger import logger
 
-FILE_PATH = "data/business_metrics.xlsx"
+
+class PipelineExecutionError(RuntimeError):
+    """Raised when a scheduled business analysis cannot complete."""
 
 
-def persist_latest_results(hybrid_report):
+def persist_latest_results(
+    hybrid_report,
+    business_findings=(),
+    *,
+    require_email=False,
+):
     try:
         initialize_database()
 
@@ -38,18 +55,9 @@ def persist_latest_results(hybrid_report):
         auto_resolve_alerts(flagged["metric"].tolist())
         save_anomalies(flagged)
         new_alerts = manage_alerts(flagged)
-
-        for alert in new_alerts:
-            try:
-                send_anomaly_email(alert)
-            except Exception as error:
-                logger.error(
-                    "Email notification failed | metric=%s | error_type=%s",
-                    alert.get("metric", "unknown"),
-                    type(error).__name__,
-                )
-
-        return get_alerts(), new_alerts, get_anomaly_history(), True
+        pending_emails = get_pending_email_alerts(flagged)
+        history = get_anomaly_history()
+        alerts = get_alerts()
     except (ConfigurationError, OSError, sqlite3.Error) as error:
         logger.error(
             "SQLite persistence failed (%s). Continuing with analysis.",
@@ -57,16 +65,45 @@ def persist_latest_results(hybrid_report):
         )
         return [], [], [], False
 
+    if not email_is_configured():
+        if require_email:
+            validate_email_configuration()
+        if pending_emails:
+            logger.info(
+                "Email notification skipped; configure SMTP settings to deliver alerts."
+            )
+    else:
+        for alert in pending_emails:
+            try:
+                send_anomaly_email(alert, business_findings)
+            except EmailDeliveryError as error:
+                logger.error(
+                    "Email delivery failed | metric=%s | error=%s",
+                    alert["metric"],
+                    error,
+                )
+                raise
+            else:
+                try:
+                    mark_email_alert_sent(alert["alert_id"])
+                except (ConfigurationError, OSError, sqlite3.Error) as error:
+                    raise PipelineExecutionError(
+                        "Email was delivered, but its delivery status could "
+                        f"not be saved ({type(error).__name__})."
+                    ) from error
 
-def main() -> None:
-    # 1. Load data
+    return alerts, new_alerts, history, True
+
+
+def run_pipeline(*, require_email=False) -> None:
+    if require_email:
+        validate_email_configuration()
+
     try:
-        df = load_data(FILE_PATH)
+        df = load_data()
     except DataLoadError as error:
-        print(f"DATA LOAD ERROR: {error}")
-        raise SystemExit(1) from error
+        raise PipelineExecutionError(str(error)) from error
 
-    # 2. Validate
     issues = validate_data(df)
 
     print("\nDATA QUALITY REPORT")
@@ -78,22 +115,35 @@ def main() -> None:
         print("No data quality issues detected.")
 
     if issues:
-        print("\nAnalysis stopped due to data quality issues.")
-        raise SystemExit(1)
+        raise PipelineExecutionError(
+            "Analysis stopped because the dataset failed validation."
+        )
 
-    # 3. Analyze metrics
     analyzed_df = analyze_metrics(df)
     hybrid_report = detect_hybrid_anomalies(analyzed_df)
+    latest_date = hybrid_report["date"].max()
+    latest_report = hybrid_report[hybrid_report["date"] == latest_date]
+    flagged = latest_report[latest_report["severity"] != "Normal"]
+    business_findings = analyze_business_patterns(latest_report)
+
+    print("\nBUSINESS SUMMARY")
+    print(format_business_summary(business_findings))
 
     print("\nEMAIL NOTIFICATION SYSTEM")
 
     alerts, new_alerts, history, database_available = persist_latest_results(
-        hybrid_report
+        hybrid_report,
+        business_findings,
+        require_email=require_email,
     )
     if not database_available:
         print(
             "SQLite is unavailable; continuing without saved history or alerts."
         )
+        if require_email:
+            raise PipelineExecutionError(
+                "Scheduled monitoring requires SQLite persistence."
+            )
 
     print("\n" + "=" * 60)
     print("ACTIVE ALERTS")
@@ -135,10 +185,6 @@ def main() -> None:
     print("HYBRID ANOMALY DETECTION REPORT")
     print("=" * 60)
 
-    latest_date = hybrid_report["date"].max()
-    latest_report = hybrid_report[hybrid_report["date"] == latest_date]
-    flagged = latest_report[latest_report["severity"] != "Normal"]
-
     if flagged.empty:
         print("No hybrid anomalies detected for the latest date.")
     else:
@@ -156,6 +202,18 @@ def main() -> None:
             print("Modified Z-score:", round(row["modified_zscore"], 2))
             print("Votes:", row["votes"], "/ 3")
             print("-" * 60)
+
+
+def main() -> None:
+    try:
+        run_pipeline()
+    except (
+        EmailConfigurationError,
+        EmailDeliveryError,
+        PipelineExecutionError,
+    ) as error:
+        print(f"PIPELINE ERROR: {error}")
+        raise SystemExit(1) from error
 
 
 if __name__ == "__main__":

@@ -19,12 +19,18 @@ local analysis and deterministic fallback.
 
 ```mermaid
 flowchart TD
-    Workbook["Sample Excel workbook"] --> Loader["Load and validate data"]
+    Workbook["Configured Excel workbook"] --> Loader["Load and validate data"]
     Loader --> Analysis["Rolling baseline, Z-score, MAD and hybrid detection"]
     Analysis --> Reasoning["Rule-based business reasoning"]
     Analysis --> Storage["SQLite anomaly history and alerts"]
     Reasoning --> Dashboard["Streamlit dashboard"]
     Storage --> Dashboard
+    Scheduler["Daily local scheduler"] --> Pipeline["Batch analysis pipeline"]
+    Workbook --> Pipeline
+    Pipeline --> Analysis
+    Pipeline --> Storage
+    Pipeline --> Summary["Business summary and evidence"]
+    Summary --> Email["SMTP anomaly alert"]
     Dashboard --> Agent["MultiProviderAgent"]
     Agent --> Tools["Allowlisted tools with schema validation"]
     Agent --> Router["ProviderRouter, retries and monitoring"]
@@ -46,7 +52,8 @@ Providerless operation uses local analysis and deterministic responses.
   detection, MAD detection, hybrid detection, and cross-metric analysis.
 - Deterministic cross-metric explanations and recommended actions.
 - SQLite persistence for anomaly history and alerts.
-- Alert acknowledgement/resolution and optional SMTP email notifications.
+- Alert acknowledgement/resolution, retryable SMTP email alerts, and a
+  configurable daily local scheduler.
 - NVIDIA provider adapter with shared routing and monitoring abstractions,
   bounded retries, allowlisted tool calls, and deterministic local fallback.
 
@@ -123,16 +130,21 @@ cp .env.example .env
 `NVIDIA_API_KEY` and `NVIDIA_MODEL` enable NVIDIA. Set `NVIDIA_MODEL` to an
 exact NVIDIA API Catalog model ID; the example configuration uses
 `nvidia/nemotron-3.5-bolt-e4b`. NVIDIA is optional for deterministic analysis
-and offline tests. Email notifications are also optional and require `SMTP_EMAIL`,
-`SMTP_PASSWORD` (a Gmail app password), and `ALERT_RECEIVER`. Never commit
+and offline tests. Manual pipeline runs can operate without SMTP, but the
+daily scheduled monitor requires `SMTP_EMAIL`, `SMTP_PASSWORD` (a Gmail app
+password), and `ALERT_RECEIVER` before it analyzes the workbook. Never commit
 `.env` or paste credentials into source code.
 
 Runtime settings have safe defaults and are validated at startup:
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
+| `BUSINESS_DATA_PATH` | `data/business_metrics.xlsx` | Local Excel workbook path |
+| `BUSINESS_DATA_HOST_PATH` | `./data/business_metrics.xlsx` | Host workbook mounted read-only by Compose |
 | `ANOMALY_DB_PATH` | `anomaly_history.db` | SQLite database location |
 | `SQLITE_BUSY_TIMEOUT_SECONDS` | `10` | Maximum SQLite lock wait |
+| `PIPELINE_RUN_TIME` | `08:00` | Daily scheduled run time in 24-hour local time |
+| `BUSINESS_TIMEZONE` | `Asia/Kolkata` | IANA timezone used by the daily scheduler |
 | `PROVIDER_TIMEOUT_SECONDS` | `30` | Provider request timeout; maximum `120` |
 | `PROVIDER_MAX_ATTEMPTS` | `2` | Retry attempts; maximum `5` |
 | `AGENT_MAX_ITERATIONS` | `5` | Agent loop bound; maximum `10` |
@@ -149,8 +161,11 @@ Logs are emitted to the console and, when writable, to `agent.log`, rotated at
 2 MB with three backups. If the log directory is unavailable, console logging
 continues with a warning.
 
-The bundled `data/business_metrics.xlsx` is the dashboard input. Running
-`python create_dataset.py` regenerates it with synthetic data.
+The bundled `data/business_metrics.xlsx` is the default dashboard and pipeline
+input. Set `BUSINESS_DATA_PATH` to use a different local workbook. In Docker,
+set `BUSINESS_DATA_HOST_PATH` to the host file to mount; Compose maps it to the
+container data path. Running `python create_dataset.py` regenerates the
+synthetic sample workbook.
 
 ## Run the application
 
@@ -161,8 +176,9 @@ streamlit run dashboard.py
 ```
 
 The dashboard is organized into Overview, Data, Anomaly Analysis, Business
-Insights, Alerts, AI Agent, and History. It currently uses the bundled sample
-workbook rather than accepting custom uploads. Anomaly explanations distinguish
+Insights, Alerts, AI Agent, and History. It uses the configured workbook path
+(the bundled sample by default) and does not offer a file-upload control.
+Anomaly explanations distinguish
 measured evidence from unverified hypotheses; AI requests use configured
 providers when available and deterministic local fallback otherwise.
 
@@ -175,10 +191,23 @@ Run the batch analysis and alert pipeline:
 python main.py
 ```
 
-The batch pipeline may send email when new alerts are created and SMTP is
-configured. `run_pipeline.sh` wraps this command and writes local logs. There
-is no built-in scheduler; use an operating-system scheduler to invoke the
-wrapper if recurring runs are needed.
+Manual runs send email when SMTP is configured; without SMTP, email delivery
+is skipped while local analysis and alert history still work. The report
+includes measured anomalies, rule-based observations, explicitly labeled
+hypotheses, and suggested actions. `run_pipeline.sh` wraps this command and
+writes local logs.
+
+Run the built-in daily scheduler in the foreground:
+
+```bash
+python -m src.scheduler
+```
+
+It runs the pipeline once per day at `PIPELINE_RUN_TIME` in
+`BUSINESS_TIMEZONE` (default: 08:00 Asia/Kolkata). Scheduled runs require SMTP
+configuration and report a clear error without analyzing if it is missing.
+Failed email deliveries remain pending and are retried on the next scheduled
+run. The scheduler does not call the NVIDIA provider.
 
 ## Agent workflow
 
@@ -284,7 +313,15 @@ docker compose up --build
 ```
 
 Open [http://localhost:8501](http://localhost:8501). To use another host port,
-set `STREAMLIT_PORT` in `.env`, for example `STREAMLIT_PORT=8502`.
+set `STREAMLIT_PORT` in `.env`, for example `STREAMLIT_PORT=8502`. Compose
+starts both the dashboard and the daily scheduler. Set
+`PIPELINE_RUN_TIME` and `BUSINESS_TIMEZONE` in `.env` to choose the schedule.
+The scheduler requires SMTP configuration for its daily analysis; the
+dashboard itself remains usable without SMTP or NVIDIA credentials.
+
+To monitor a different host workbook, set `BUSINESS_DATA_HOST_PATH` in `.env`
+to its path. Compose mounts that file read-only into the app and scheduler.
+The default is `./data/business_metrics.xlsx`.
 
 Stop the service with:
 
@@ -301,13 +338,15 @@ no longer needed.
 - `anomaly-data` stores SQLite at
   `/var/lib/ai-business-anomaly-agent/anomaly_history.db`.
 - `agent-reports` stores application logs under `/app/reports`.
-- `./data` is mounted read-only at `/app/data`, keeping the workbook available
-  without masking application source files.
+- The configured workbook is mounted read-only at
+  `/app/data/business_metrics.xlsx`.
 - `ANOMALY_DB_PATH` selects the SQLite location; it defaults to
   `anomaly_history.db` outside Compose for backward compatibility.
 
-The container health check requires both the local Streamlit health endpoint
-and the initialized SQLite schema. It does not contact NVIDIA.
+The container health check verifies the local Streamlit health endpoint only.
+It does not initialize or check the SQLite schema and does not contact NVIDIA.
+The dashboard initializes SQLite when its app script runs for a browser
+session; the scheduled pipeline also initializes it before its first run.
 SQLite uses a bounded busy timeout and serializes alert lifecycle writes; a
 database failure is reported in the dashboard or batch output without
 returning raw database errors to the agent.
@@ -382,12 +421,17 @@ same offline checks can run locally, in Docker, and on GitHub Actions.
 - If Compose reports that `.env` is missing, copy `.env.example` as shown
   above.
 - If port 8501 is already in use, set `STREAMLIT_PORT` to an available port.
+- If the scheduler logs that SMTP settings are missing, configure
+  `SMTP_EMAIL`, `SMTP_PASSWORD`, and `ALERT_RECEIVER` in the ignored local
+  `.env`; do not put credentials in the image or commit them.
+- If the workbook cannot be read, check `BUSINESS_DATA_HOST_PATH` and ensure
+  the file exists and is readable by Docker.
 - If the health check is still starting, inspect `docker compose ps` and
   `docker compose logs app`.
 - The image runs as a non-root user. It contains no local `.env`, database,
   logs, or generated reports; credentials are supplied only at runtime.
-- The health check checks Streamlit and local SQLite only; it makes no
-  provider requests.
+- The health check checks Streamlit's local endpoint only; it makes no
+  provider requests. Open the dashboard to initialize SQLite on first run.
 
 ## Security considerations
 
@@ -407,7 +451,8 @@ same offline checks can run locally, in Docker, and on GitHub Actions.
   and real-world detector thresholds require project-specific validation.
 - NVIDIA investigations require an NVIDIA API key, network access, and
   available provider quota. The only configured external adapter is NVIDIA.
-- The application uses local SQLite storage and has no built-in scheduler.
+- The application uses local SQLite storage. Its daily scheduler runs only
+  while the host/container is running and does not backfill missed runs.
 - The evaluation data is synthetic and cannot establish real-world model or
   detector performance.
 - There is no automated backup, multi-user authorization, or centralized

@@ -5,6 +5,7 @@ import time
 from src.agent_logger import logger
 from src.config import ConfigurationError
 from src.database import DB_PATH, database_connection
+from src.data_loader import get_business_data_path
 from src.providers.unified_tools import (
     ALLOWED_TOOL_NAMES,
     MAX_ACTIVE_ALERT_LIMIT,
@@ -73,9 +74,6 @@ def get_anomaly_history(metric: str, limit: int = 10):
             "error": "Database query failed.",
         }
 
-DATA_PATH = "data/business_metrics.xlsx"
-
-
 def get_metric_summary(metric: str):
 
     if not validate_metric(metric):
@@ -83,7 +81,7 @@ def get_metric_summary(metric: str):
 
     try:
 
-        df = pd.read_excel(DATA_PATH)
+        df = pd.read_excel(get_business_data_path())
 
         if metric not in df.columns:
             return {"error": "Metric not found."}

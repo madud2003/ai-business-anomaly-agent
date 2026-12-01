@@ -42,8 +42,8 @@ python main.py
 The sample workbook contains 90 daily rows from 2026-09-01 through
 2026-11-29 and passes the current data validator. With the checked-in sample,
 the latest date produces a marketing-spend anomaly and a moderate refunds
-finding. SMTP is blank, so email notification attempts stop at configuration
-validation and do not connect to a mail server.
+finding. With SMTP blank, a manual pipeline run skips email delivery and does
+not connect to a mail server.
 
 Start the dashboard in the same terminal so it uses the same database:
 
@@ -71,8 +71,8 @@ the full sample range.
 ### 3. Data — 45 seconds
 
 Open **Data** to show the bundled Excel workbook, successful validation,
-90-row summary, date range, and preview. The dashboard currently loads this
-sample workbook; it does not offer a file-upload control.
+90-row summary, date range, and preview. The dashboard loads the configured
+workbook path; it does not offer a file-upload control.
 
 ### 4. Anomaly Analysis — 90 seconds
 
@@ -117,6 +117,22 @@ language model and may not answer arbitrary natural-language questions.
 Configuring `NVIDIA_API_KEY` and `NVIDIA_MODEL` enables NVIDIA-backed
 investigations, which require network access and may consume provider quota.
 
+### Optional daily monitoring
+
+The local scheduler runs once per day at 08:00 Asia/Kolkata by default. Change
+`PIPELINE_RUN_TIME` or `BUSINESS_TIMEZONE` in `.env` to adjust it. Scheduled
+analysis requires valid SMTP settings; manual `python main.py` runs remain
+offline-capable without SMTP. To run the scheduler in a terminal:
+
+```bash
+python -m src.scheduler
+```
+
+In Docker Compose, the scheduler starts with the dashboard and shares its
+database volume. If SMTP is missing or delivery fails, inspect
+`docker compose logs scheduler`; undelivered alerts remain eligible for the
+next scheduled retry.
+
 ### 8. History — 45 seconds
 
 Open **History** and retain the full date range. Show the metric and severity
@@ -157,9 +173,8 @@ placeholder images or screenshots from another application.
 
 ## Optional Docker smoke check on macOS
 
-Docker was unavailable during the last local audit. If Docker Desktop and
-Compose v2 are installed, first ensure a local `.env` exists (copy
-`.env.example` only if you do not already have one), then follow the
+If Docker Desktop and Compose v2 are installed, ensure a local `.env` exists.
+Copy `.env.example` only if you do not already have one, then follow the
 build/health/persistence commands in the README's Docker section. Those
 commands run the batch pipeline with NVIDIA and SMTP credentials blank,
 compare the SQLite anomaly count before and after a container restart, and

@@ -14,7 +14,11 @@ from src.agent_tools import execute_tool
 from src.alert_manager import acknowledge_alert, resolve_alert
 from src.business_reasoning import analyze_business_patterns
 from src.config import ConfigurationError, non_negative_int_setting
-from src.data_loader import DataLoadError, load_data
+from src.data_loader import (
+    DataLoadError,
+    get_business_data_path,
+    load_data,
+)
 from src.data_validator import validate_data
 from src.database import (
     DB_PATH,
@@ -32,7 +36,6 @@ from src.providers.provider_router import ProviderRouter
 from src.providers.response import AgentResult, LLMResponse
 
 
-FILE_PATH = "data/business_metrics.xlsx"
 METRIC_LABELS = {
     "revenue": "Revenue",
     "orders": "Orders",
@@ -61,7 +64,7 @@ ANOMALY_COLUMNS = [
 
 @st.cache_data
 def load_business_data():
-    return load_data(FILE_PATH)
+    return load_data(get_business_data_path())
 
 
 @st.cache_data
@@ -354,7 +357,7 @@ def render_overview():
 
 def render_data():
     st.title("Data")
-    st.caption("The dashboard currently loads the bundled sample workbook.")
+    st.caption(f"Configured workbook: `{get_business_data_path()}`")
     if st.button("Reload sample dataset", type="secondary"):
         load_business_data.clear()
         st.rerun()

@@ -182,3 +182,22 @@ def analyze_business_patterns(latest_report):
 
 
     return findings
+
+
+def format_business_summary(findings):
+    sections = []
+    for finding in findings:
+        sections.append(
+            "\n".join(
+                (
+                    f"{finding['pattern']}: {finding['observation']}",
+                    f"Priority: {finding['severity']}.",
+                    (
+                        "Potential explanation (hypothesis): "
+                        f"{finding['hypothesis']}"
+                    ),
+                    f"Suggested action: {finding['recommendation']}",
+                )
+            )
+        )
+    return "\n\n".join(sections)
