@@ -1,13 +1,19 @@
 
+import os
 import sqlite3
 from pathlib import Path
 
+from dotenv import load_dotenv
 
-DB_PATH = Path("anomaly_history.db")
+
+load_dotenv()
+
+DB_PATH = Path(os.getenv("ANOMALY_DB_PATH", "anomaly_history.db"))
 
 
 def initialize_database():
 
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH)
 
     cursor = connection.cursor()

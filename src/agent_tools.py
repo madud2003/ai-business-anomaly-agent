@@ -3,8 +3,7 @@ import pandas as pd
 import time
 
 from src.agent_logger import logger
-
-DB_PATH = "anomaly_history.db"
+from src.database import DB_PATH
 
 ALLOWED_METRICS = {
     "revenue",
@@ -117,12 +116,6 @@ def get_metric_summary(metric: str):
         return {
             "error": "Unable to calculate metric summary."
         }
-
-DB_PATH = "anomaly_history.db"
-
-
-DB_PATH = "anomaly_history.db"
-
 
 def get_active_alerts(limit=None):
 

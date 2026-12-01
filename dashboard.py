@@ -24,8 +24,8 @@ from src.providers.provider_monitor import ProviderMonitor
 from src.providers.provider_router import ProviderRouter
 from src.providers.errors import classify_provider_error
 from src.providers.response import AgentResult, LLMResponse
+from src.database import DB_PATH, initialize_database
 
-DB_PATH = "anomaly_history.db"
 FILE_PATH = "data/business_metrics.xlsx"
 
 
@@ -100,6 +100,8 @@ st.set_page_config(
     page_icon="📊",
     layout="wide"
 )
+
+initialize_database()
 
 
 # ==================================================

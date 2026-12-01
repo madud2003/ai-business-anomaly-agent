@@ -2,7 +2,7 @@
 import sqlite3
 from datetime import datetime
 
-DB_PATH = "anomaly_history.db"
+from src.database import DB_PATH
 
 
 def manage_alerts(flagged):
@@ -110,9 +110,6 @@ def get_alerts():
     connection.close()
 
     return alerts
-
-DB_PATH = "anomaly_history.db"
-
 
 def acknowledge_alert(metric):
 

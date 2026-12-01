@@ -1,0 +1,23 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      ANOMALY_DB_PATH: /var/lib/ai-business-anomaly-agent/anomaly_history.db
+      STREAMLIT_SERVER_HEADLESS: "true"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+    ports:
+      - "${STREAMLIT_PORT:-8501}:8501"
+    volumes:
+      - ./data:/app/data:ro
+      - anomaly-data:/var/lib/ai-business-anomaly-agent
+      - agent-reports:/app/reports
+    init: true
+    restart: unless-stopped
+
+volumes:
+  anomaly-data:
+  agent-reports:

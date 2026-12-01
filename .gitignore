@@ -38,10 +38,7 @@ dist/
 /reports/evaluation_report.json
 /reports/evaluations/
 
-# Development-only quality infrastructure (kept in local workspaces)
-/tests/
-/evals/
-/src/evaluation/
+# Legacy manual script mutates the local SQLite database when executed
 /test_alert_management.py
 
 # Temporary files
