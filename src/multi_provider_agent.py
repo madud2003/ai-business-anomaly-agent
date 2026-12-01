@@ -101,6 +101,9 @@ class MultiProviderAgent:
                         source="llm_generated",
                         status="partial" if tool_errors else "complete",
                         provider=response.provider or provider_name,
+                        error_category=(
+                            "TOOL_ERROR" if tool_errors else None
+                        ),
                     )
 
                 logger.warning("Provider returned no text or tool calls.")
@@ -311,6 +314,22 @@ class MultiProviderAgent:
             {},
         )
         category = latest_detail.get("category")
+        if not category:
+            monitor = getattr(self.router, "monitor", None)
+            provider_states = getattr(monitor, "providers", {})
+            if isinstance(provider_states, Mapping):
+                last_failure = max(
+                    (
+                        state
+                        for state in provider_states.values()
+                        if isinstance(state, Mapping)
+                        and state.get("last_error_category")
+                    ),
+                    key=lambda state: state.get("last_failure") or 0,
+                    default=None,
+                )
+                if last_failure:
+                    category = last_failure["last_error_category"]
         terminal = bool(failure and failure.get("terminal"))
         status = "provider_error" if terminal else "provider_unavailable"
         provider_message = (

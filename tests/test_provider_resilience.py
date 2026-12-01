@@ -313,6 +313,7 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertIsInstance(result, AgentResult)
         self.assertEqual(result.source, "deterministic_fallback")
         self.assertEqual(result.status, "provider_unavailable")
+        self.assertEqual(result.error_category, "UNKNOWN")
         self.assertIn("average: 42", result.content)
         dispatcher.assert_called_once_with(
             "get_metric_summary",

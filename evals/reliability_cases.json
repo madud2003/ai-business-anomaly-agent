@@ -1,0 +1,18 @@
+{
+  "category": "reliability",
+  "case_ids": [
+    "reliability-timeout-failover",
+    "reliability-quota-suppression",
+    "reliability-authentication-attention",
+    "reliability-all-providers-unavailable",
+    "reliability-deterministic-anomaly-fallback",
+    "reliability-retry-limit",
+    "reliability-agent-loop-limit",
+    "reliability-rate-limit",
+    "reliability-server-error",
+    "reliability-connection-failure",
+    "reliability-invalid-response",
+    "reliability-provider-recovery",
+    "reliability-cooldown"
+  ]
+}

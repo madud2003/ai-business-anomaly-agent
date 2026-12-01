@@ -1,0 +1,19 @@
+{
+  "category": "detection",
+  "case_ids": [
+    "detect-revenue-anomaly",
+    "detect-traffic-anomaly",
+    "detect-conversion-anomaly",
+    "detect-refund-anomaly",
+    "detect-multiple-anomalies",
+    "detect-no-anomaly",
+    "detect-revenue-drop",
+    "detect-orders-decline",
+    "detect-traffic-decline",
+    "detect-conversion-decline",
+    "detect-marketing-spend-increase",
+    "detect-gradual-trend",
+    "detect-normal-variation",
+    "detect-isolated-percentage-vote"
+  ]
+}

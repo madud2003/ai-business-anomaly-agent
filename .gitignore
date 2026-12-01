@@ -1,6 +1,44 @@
+# Secrets and local configuration
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python environments, bytecode, and test/build caches
 venv/
+.venv/
+env/
 __pycache__/
-*.pyc
-anomaly_history.db
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# IDE and operating-system files
+.vscode/
+.idea/
 .DS_Store
+*.swp
+*.swo
+
+# Local runtime data and logs
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.log
+
+# Generated evaluation reports and baselines
+/reports/evaluation_report.json
+/reports/evaluations/
+
+# Temporary files
+*.tmp
+*.bak
+*.orig

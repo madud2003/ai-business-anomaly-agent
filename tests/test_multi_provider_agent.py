@@ -295,9 +295,12 @@ class MultiProviderAgentTests(unittest.TestCase):
             dispatcher=dispatcher,
         )
 
-        answer = agent.run("Show refund anomaly history.")
+        result = agent.run_result("Show refund anomaly history.")
 
-        self.assertEqual(answer, "The lookup failed.")
+        self.assertEqual(result.content, "The lookup failed.")
+        self.assertEqual(result.source, "llm_generated")
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.error_category, "TOOL_ERROR")
         self.assertEqual(
             provider.messages[1][-1]["content"],
             {"error": "Tool execution failed."},

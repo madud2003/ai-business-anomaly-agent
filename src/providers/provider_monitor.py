@@ -128,10 +128,9 @@ class ProviderMonitor:
                 needs_attention=True,
             )
         elif category == ErrorCategory.QUOTA_EXHAUSTED:
-            duration = (
-                error.retry_after
-                if error.retry_after is not None
-                else self.quota_cooldown_seconds
+            duration = max(
+                self.quota_cooldown_seconds,
+                error.retry_after or 0,
             )
             self.suppress(
                 provider_name,
@@ -154,11 +153,12 @@ class ProviderMonitor:
         self,
         provider_name: str,
         *,
-        reason: str,
+        reason: ErrorCategory | str,
         duration: float | None = None,
         permanent: bool = False,
         needs_attention: bool = False,
     ) -> None:
+        reason = ErrorCategory(reason).value
         state = self.providers[provider_name]
         state["suppression_reason"] = reason
         state["suppression_permanent"] = permanent
@@ -185,6 +185,11 @@ class ProviderMonitor:
         fallback_provider,
         reason=None,
     ):
+        if reason is not None:
+            try:
+                reason = ErrorCategory(reason).value
+            except (TypeError, ValueError):
+                reason = ErrorCategory.UNKNOWN.value
         event = {
             "timestamp": time.time(),
             "failed_provider": failed_provider,

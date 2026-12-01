@@ -104,8 +104,10 @@ class DeterministicFallback:
     @staticmethod
     def _find_metric(query: str) -> str | None:
         aliases = {
+            "orders": ("order",),
             "conversion_rate": ("conversion rate",),
             "marketing_spend": ("marketing spend",),
+            "refunds": ("refund",),
         }
         for metric in sorted(ALLOWED_METRICS, key=len, reverse=True):
             names = (metric.replace("_", " "), *aliases.get(metric, ()))

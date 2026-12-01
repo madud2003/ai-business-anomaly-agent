@@ -74,7 +74,10 @@ class ProviderError(Exception):
             and not isinstance(status_code, bool)
             else None
         )
-        self.metadata = dict(metadata or {})
+        safe_metadata = metadata or {}
+        self.metadata = {
+            "sdk_error_type": safe_metadata["sdk_error_type"]
+        } if isinstance(safe_metadata.get("sdk_error_type"), str) else {}
         super().__init__(self.safe_message)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,21 +121,44 @@ def classify_provider_error(
         "daily limit",
         "billing limit",
     )
-    if any(signal in marker_text for signal in quota_signals) or any(
-        signal in message_text for signal in quota_signals
+    structured_markers = " ".join(
+        _structured_error_markers(error)
+    ).lower()
+    if any(signal in structured_markers for signal in quota_signals):
+        category = ErrorCategory.QUOTA_EXHAUSTED
+    elif (
+        "authentication" in class_name
+        or "unauthorized" in class_name
+        or status_code == 401
+        or "invalid api key" in message_text
+        or "authentication failed" in message_text
+    ):
+        category = ErrorCategory.AUTHENTICATION
+    elif (
+        "permissiondenied" in class_name
+        or "forbidden" in class_name
+        or status_code == 403
+        or "permission denied" in message_text
+    ):
+        category = ErrorCategory.PERMISSION_DENIED
+    elif (
+        any(signal in marker_text or signal in message_text for signal in quota_signals)
+        and status_code in {None, 429}
     ):
         category = ErrorCategory.QUOTA_EXHAUSTED
-    elif "ratelimit" in class_name or status_code == 429:
+    elif (
+        "ratelimit" in class_name
+        or status_code == 429
+        or "too many requests" in message_text
+    ):
         category = ErrorCategory.RATE_LIMIT
-    elif "authentication" in class_name or "unauthorized" in class_name:
-        category = ErrorCategory.AUTHENTICATION
-    elif "permissiondenied" in class_name or "forbidden" in class_name:
-        category = ErrorCategory.PERMISSION_DENIED
     elif "timeout" in class_name or status_code in {408, 504}:
         category = ErrorCategory.TIMEOUT
     elif "connection" in class_name or isinstance(error, ConnectionError):
         category = ErrorCategory.CONNECTION_ERROR
     elif "badrequest" in class_name or status_code in {400, 422}:
+        category = ErrorCategory.INVALID_REQUEST
+    elif "invalid request" in message_text:
         category = ErrorCategory.INVALID_REQUEST
     elif status_code is not None and 500 <= status_code <= 599:
         category = ErrorCategory.SERVER_ERROR
@@ -189,6 +215,24 @@ def _error_markers(error: BaseException) -> list[str]:
                 value = item.get(key)
                 if isinstance(value, str):
                     markers.append(value)
+    return markers
+
+
+def _structured_error_markers(error: BaseException) -> list[str]:
+    markers = []
+    for value in (
+        getattr(error, "status", None),
+        getattr(error, "code", None),
+    ):
+        if isinstance(value, (str, int)):
+            markers.append(str(value))
+
+    for item in _walk_error_data(getattr(error, "response_json", None)):
+        if isinstance(item, dict):
+            for key in ("status", "reason", "code", "message"):
+                value = item.get(key)
+                if isinstance(value, (str, int)):
+                    markers.append(str(value))
     return markers
 
 

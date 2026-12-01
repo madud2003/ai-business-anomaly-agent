@@ -18,6 +18,7 @@ from src.alert_manager import (
     resolve_alert,
     auto_resolve_alerts
 )
+from src.email_notifier import send_anomaly_email
 
 FILE_PATH = "data/business_metrics.xlsx"
 
