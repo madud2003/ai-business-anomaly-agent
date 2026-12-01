@@ -38,6 +38,12 @@ dist/
 /reports/evaluation_report.json
 /reports/evaluations/
 
+# Development-only quality infrastructure (kept in local workspaces)
+/tests/
+/evals/
+/src/evaluation/
+/test_alert_management.py
+
 # Temporary files
 *.tmp
 *.bak

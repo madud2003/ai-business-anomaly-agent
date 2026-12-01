@@ -26,15 +26,7 @@ AI investigation requests
   -> MultiProviderAgent and allowlisted tool dispatcher
   -> ProviderRouter (Gemini / NVIDIA), failover and ProviderMonitor
   -> deterministic local fallback when providers are unavailable
-
-Offline quality checks
-  -> synthetic golden dataset and existing business components
-  -> detection, reasoning, tool, reliability and data-validation scores
-  -> JSON/Markdown reports and optional regression baselines
 ```
-
-The evaluation framework is separate from production execution and never
-calls external providers.
 
 ## Core features
 
@@ -47,7 +39,6 @@ calls external providers.
 - Gemini and NVIDIA provider adapters with unified tool schemas, centralized
   validation/allowlisting, provider routing, monitoring, failover, and
   deterministic fallback.
-- Offline synthetic evaluation, regression comparisons, and report history.
 
 ## Technology stack
 
@@ -56,7 +47,6 @@ calls external providers.
 - SQLite for local anomaly and alert storage
 - Google Gen AI SDK and the OpenAI-compatible NVIDIA API client
 - python-dotenv for local configuration
-- `unittest` for offline tests
 
 ## Project structure
 
@@ -68,10 +58,7 @@ calls external providers.
 ├── create_dataset.py            # Synthetic Excel dataset generator
 ├── data/business_metrics.xlsx   # Application input data
 ├── src/                         # Production analysis, agent, tools and providers
-│   ├── providers/               # Adapters, router, monitoring and analytics
-│   └── evaluation/              # Offline evaluation and reporting
-├── evals/                       # Synthetic golden dataset and category indexes
-├── tests/                       # Offline unit and integration tests
+│   └── providers/               # Adapters, router, monitoring and analytics
 ├── reports/                     # Local logs and generated reports (ignored)
 ├── requirements.txt
 └── .env.example                 # Configuration template with placeholders
@@ -129,33 +116,12 @@ configured. `run_pipeline.sh` wraps this command and writes local logs. There
 is no built-in scheduler; use an operating-system scheduler to invoke the
 wrapper if recurring runs are needed.
 
-## Tests and offline evaluation
-
-Run the existing offline test suite (no Gemini or NVIDIA API calls):
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Run the synthetic evaluation benchmark:
-
-```bash
-python -m src.evaluation.evaluator
-```
-
-The benchmark covers 50 synthetic cases across detection, reasoning, tool
-behavior, provider reliability, and data validation. It writes generated
-reports under `reports/evaluations/` and the compatibility report at
-`reports/evaluation_report.json`; these outputs are intentionally ignored by
-Git. To create or compare a regression baseline, see the CLI options in
-`src/evaluation/evaluator.py`.
-
 ## Security considerations
 
 - Keep provider and SMTP credentials in a local `.env`, which is ignored by
   Git. `.env.example` contains placeholders only.
 - Do not commit logs, local databases, generated reports, or real business
-  data. The bundled workbook and evaluation fixtures are synthetic.
+  data. The bundled workbook contains synthetic data.
 - Provider requests require external network access and are subject to
   provider quotas. Do not send sensitive business or personal data unless
   authorized.
@@ -166,16 +132,11 @@ Git. To create or compare a regression baseline, see the CLI options in
 
 - The bundled workbook is a small synthetic dataset; production data sources
   and real-world detector thresholds require project-specific validation.
-- The evaluation rubric is deterministic and does not measure every aspect
-  of free-form language quality. Tool-selection cases are scripted and do not
-  evaluate an LLM's intent recognition.
 - Provider availability depends on credentials, network access, and quota.
 - The application uses local SQLite storage and has no built-in scheduler.
-- Performance benchmarks are omitted because timings from the synthetic suite
-  are not representative.
 
 ## Roadmap
 
 - Containerization is a future milestone and is not included in this version.
 - Add deployment-specific data connectors and operational monitoring.
-- Expand validated real-world evaluation datasets and detector calibration.
+- Improve detector calibration with domain-specific production data.

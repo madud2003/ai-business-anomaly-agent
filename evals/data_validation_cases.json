@@ -1,7 +1,0 @@
-{
-  "category": "data_validation",
-  "case_ids": [
-    "validate-missing-value",
-    "validate-invalid-row"
-  ]
-}
